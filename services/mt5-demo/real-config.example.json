@@ -1,0 +1,6 @@
+{
+  "account_mode": "real",
+  "expected_server": "Exness-MT5Real11",
+  "supervisor_enabled": false,
+  "duplicate_window_seconds": 3.0
+}

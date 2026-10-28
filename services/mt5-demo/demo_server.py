@@ -1,7 +1,8 @@
-"""Versioned XAUUSDm demo deployment: native 0.7 tools plus research adapters.
+"""Versioned XAUUSDm deployment: native 0.7 tools plus research adapters.
 
 MIT for this deployment; loaded research functions retain their AGPL license.
-Never start this module with a real account. No rules or orders are created on startup.
+Real accounts require an explicit profile and an exact server match.
+No rules or orders are created on startup.
 """
 import argparse
 import asyncio
@@ -29,29 +30,54 @@ CORE_COMMIT = '207496cb29111720c0eefaf613982a5febac0863'
 SYMBOL = 'XAUUSDm'
 LOCK = threading.RLock()
 BOUND_ACCOUNT = None
+SESSION_CONFIG = None
+CONFIG_PATH = None
+LAUNCH_OPTIONS = {}
+CHECK_ONLY = False
 REAL_ORDER_SEND = mt5.order_send
 
 
 def configuration():
     """Load private deployment settings, retaining environment risk limits."""
-    path = ROOT/'demo-config.json'
+    path = CONFIG_PATH or ROOT/'demo-config.json'
     config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    if CONFIG_PATH and not path.exists():
+        raise ValueError('No existe el archivo de configuración solicitado')
+    config.update(LAUNCH_OPTIONS)
+    config.setdefault('account_mode', 'demo')
+    if config['account_mode'] not in ('demo', 'real'):
+        raise ValueError('account_mode debe ser demo o real')
+    if config.get('expected_server') == 'MT5Real11':
+        config['expected_server'] = 'Exness-MT5Real11'
+    if config['account_mode'] == 'real' and not config.get('expected_server'):
+        raise ValueError('Una cuenta real requiere expected_server explícito')
+    if config.get('expected_server') is not None and (not isinstance(config['expected_server'], str) or not config['expected_server'].strip()):
+        raise ValueError('expected_server debe ser un nombre de servidor exacto')
+    if config.get('expected_login') is not None and (type(config['expected_login']) is not int or config['expected_login'] <= 0):
+        raise ValueError('expected_login debe ser un número de cuenta positivo')
     config.setdefault('terminal_path', r'C:\Program Files\MetaTrader 5\terminal64.exe')
-    config.setdefault('state_db', str(ROOT/'data/state.sqlite3'))
-    config.setdefault('supervisor_enabled', True)
+    state_name = 'state-real.sqlite3' if config['account_mode'] == 'real' else 'state.sqlite3'
+    config.setdefault('state_db', str(ROOT/'data'/state_name))
+    config.setdefault('supervisor_enabled', config['account_mode'] == 'demo')
     config.setdefault('duplicate_window_seconds', 3.0)
     if config['duplicate_window_seconds'] != 3.0:
         raise ValueError('This deployment preserves the owner-selected 3-second duplicate window')
     return config
 
 
-def ensure_demo(*, writing=False):
-    """Refuse disconnected terminals, live accounts and account changes."""
+def ensure_account(*, writing=False):
+    """Enforce account mode, configured server/login and session identity."""
+    config = SESSION_CONFIG if SESSION_CONFIG is not None else configuration()
     account, terminal = mt5.account_info(), mt5.terminal_info()
     if account is None or terminal is None or not terminal.connected:
-        raise RuntimeError('MT5 no está conectado a una cuenta demo')
-    if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
-        raise RuntimeError('Solo se permiten cuentas DEMO')
+        raise RuntimeError('MT5 no está conectado a una cuenta')
+    expected_mode = mt5.ACCOUNT_TRADE_MODE_REAL if config['account_mode'] == 'real' else mt5.ACCOUNT_TRADE_MODE_DEMO
+    if account.trade_mode != expected_mode:
+        raise RuntimeError('La cuenta MT5 no corresponde al modo '+config['account_mode'].upper())
+    if config.get('expected_server') and account.server != config['expected_server']:
+        raise RuntimeError('El servidor MT5 no coincide con expected_server')
+    if config.get('expected_login') is not None and account.login != config['expected_login']:
+        raise RuntimeError('La cuenta MT5 no coincide con expected_login')
     if BOUND_ACCOUNT is not None and (account.login, account.server) != BOUND_ACCOUNT:
         raise RuntimeError('La cuenta MT5 cambió; reconecta el MCP para vincularla de nuevo')
     if writing and (not terminal.trade_allowed or terminal.tradeapi_disabled or
@@ -60,8 +86,13 @@ def ensure_demo(*, writing=False):
     return account, terminal
 
 
+def ensure_demo(*, writing=False):
+    """Compatibility name for research adapters; applies the configured mode."""
+    return ensure_account(writing=writing)
+
+
 def checked_order_send(request):
-    """Check demo binding and permissions at the last native send boundary."""
+    """Check configured account binding and permissions at the final send boundary."""
     with LOCK:
         ensure_demo(writing=True)
         return REAL_ORDER_SEND(request)
@@ -78,25 +109,26 @@ class DemoBridge(Bridge):
 
 @asynccontextmanager
 async def lifespan(server):
-    global BOUND_ACCOUNT
+    global BOUND_ACCOUNT, SESSION_CONFIG
     config = configuration()
     client = None
     bridge = None
     supervisor = None
-    if not mt5.initialize(config['terminal_path'], timeout=15000):
-        raise RuntimeError('No se pudo conectar con el terminal MT5')
     try:
+        SESSION_CONFIG = config
+        if not mt5.initialize(config['terminal_path'], timeout=15000):
+            raise RuntimeError('No se pudo conectar con el terminal MT5')
         account, _ = ensure_demo()
         BOUND_ACCOUNT = (account.login, account.server)
         client = MT5Client(config={
             'path': config['terminal_path'], 'state_db': config['state_db'],
-            'risk': {'duplicate_window_seconds': 3.0, 'allow_live_trading': False},
+            'risk': {'duplicate_window_seconds': 3.0, 'allow_live_trading': config['account_mode'] == 'real'},
         })
         client.connect()
         ensure_demo()
         mt5.order_send = checked_order_send
         bridge = DemoBridge(client)
-        if config['supervisor_enabled']:
+        if config['supervisor_enabled'] and not CHECK_ONLY:
             from metatrader_client.supervisor import PositionSupervisor
             supervisor = PositionSupervisor(client.connection)
             loop = asyncio.get_running_loop()
@@ -110,6 +142,7 @@ async def lifespan(server):
             bridge.shutdown()
         mt5.order_send = REAL_ORDER_SEND
         BOUND_ACCOUNT = None
+        SESSION_CONFIG = None
         if client is not None:
             client.disconnect()
         else:
@@ -117,7 +150,8 @@ async def lifespan(server):
 
 
 mcp = FastMCP('metatrader-demo', lifespan=lifespan, log_level='WARNING', instructions=(
-    'Centro XAUUSDm, solo cuenta DEMO vinculada al iniciar. Primero demo_status. '
+    'Centro XAUUSDm, cuenta y servidor vinculados al iniciar. Primero account_status. '
+    'El modo demo o real se configura explícitamente; comprueba account_mode y account_server. '
     'Herramientas nativas 0.7: snapshots y previews devuelven error/message/data; '
     'preview_order requiere symbol="XAUUSDm" y type="BUY"/"SELL", con volume o risk_amount. '
     'Usa send_with.arguments con preview_id y un request_id estable por intención. '
@@ -128,7 +162,7 @@ mcp = FastMCP('metatrader-demo', lifespan=lifespan, log_level='WARNING', instruc
     'get_gold_research captura datos reales de MT5 y analiza en server2; no reconstruyas ni renueves timestamps. '
     'Las señales de WhatsApp/Telegram se consultan por gold-research; no son permisos de ejecución. '
     'Consulta gold-research.get_research_status para comprobar sesión y recepción de FXTradingVision; no asumirlas. '
-    'Las pruebas de envío de 0.7 en terminal demo siguen pendientes; esta instalación se verifica sin órdenes.'
+    'La conexión y sus comprobaciones no prueban ejecución; no envíes órdenes como prueba de conexión.'
 ))
 
 WRITE_TOOLS = {
@@ -148,13 +182,17 @@ for tool in upstream.mcp._tool_manager.list_tools():
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-async def demo_status(ctx: Context) -> dict:
-    """Read demo binding, deployment version, durable state and execution validation limits."""
+async def account_status(ctx: Context) -> dict:
+    """Read actual account mode/server, deployment version and durable execution settings."""
     app = ctx.request_context.lifespan_context
     def read():
         account, terminal = ensure_demo()
         return {
-            'account_is_demo': True, 'connected': terminal.connected,
+            'account_is_demo': account.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO,
+            'account_is_real': account.trade_mode == mt5.ACCOUNT_TRADE_MODE_REAL,
+            'account_mode': (SESSION_CONFIG or configuration())['account_mode'],
+            'account_server': account.server,
+            'connected': terminal.connected,
             'ready_to_trade': bool(terminal.trade_allowed and not terminal.tradeapi_disabled and
                                    account.trade_allowed and account.trade_expert),
             'algorithmic_trading_enabled': terminal.trade_allowed,
@@ -171,7 +209,13 @@ async def demo_status(ctx: Context) -> dict:
             'research_tools': sorted(RESEARCH_TOOLS),
             'numeric_risk_limits': app.client.connection.risk_guard.config.as_dict(),
         }
-    return await app.bridge.run('demo_status','read',read)
+    return await app.bridge.run('account_status','read',read)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def demo_status(ctx: Context) -> dict:
+    """Compatibility alias for account_status; reports the ACTUAL mode, including real accounts."""
+    return await account_status(ctx)
 
 
 class Collector:
@@ -214,9 +258,21 @@ async def get_gold_research(ctx: Context, count: int = 160) -> dict:
 
 
 def main():
+    global CONFIG_PATH, LAUNCH_OPTIONS, CHECK_ONLY
     parser = argparse.ArgumentParser()
     parser.add_argument('--check', action='store_true')
+    parser.add_argument('--config', type=Path, help='Private JSON deployment profile')
+    parser.add_argument('--account-mode', choices=['demo', 'real'])
+    parser.add_argument('--server', help='Exact server name; MT5Real11 aliases Exness-MT5Real11')
+    parser.add_argument('--login', type=int, help='Optional expected account number, without password')
     args = parser.parse_args()
+    CONFIG_PATH = args.config
+    LAUNCH_OPTIONS = {key: value for key, value in {
+        'account_mode': args.account_mode, 'expected_server': args.server,
+        'expected_login': args.login,
+    }.items() if value is not None}
+    CHECK_ONLY = args.check
+    configuration()  # Reject invalid profiles before touching the terminal.
     os.environ['MCP_LOG_STDERR_LEVEL'] = 'off'
     os.environ.setdefault('MCP_LOG_FILE', str(ROOT/'logs/mcp-0.7.log'))
     os.environ.setdefault('MCP_BUILD_COMMIT',CORE_COMMIT)

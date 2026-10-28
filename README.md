@@ -20,6 +20,8 @@
 
 ---
 
+Windows/Rinari XAUUSDm deployment: [demo and real profiles](services/mt5-demo/README.md), including [MT5Real11 connection](services/mt5-demo/REAL_ACCOUNT.md). Real mode requires an explicit server profile; the default stays demo.
+
 ## 📑 Table of Contents
 
 - [What is This?](#-what-is-this)
