@@ -129,3 +129,19 @@ def test_heartbeat_uses_ssh_with_stdin(monkeypatch):
 def test_client_rejects_bad_token():
     with pytest.raises(ValueError):
         TelegramClient("not-a-token")
+
+
+def test_flush_waits_for_message_in_flight():
+    """A message already taken by the worker must be delivered before flush returns."""
+    import time as _time
+
+    class SlowTelegram(FakeTelegram):
+        def send(self, text):
+            _time.sleep(0.5)
+            super().send(text)
+
+    n = Notifier(SlowTelegram(), start_thread=True)
+    n.stopped("test")
+    _time.sleep(0.05)          # the worker has dequeued it and is sending
+    n.flush(timeout=5)
+    assert len(n.client.texts) == 1

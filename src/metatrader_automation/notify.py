@@ -156,21 +156,27 @@ class Notifier:
     def _worker(self) -> None:
         while True:
             text = self._queue.get()
-            if text is None:
-                return
-            self._deliver(text)
+            try:
+                if text is None:
+                    return
+                self._deliver(text)
+            finally:
+                self._queue.task_done()
 
     def flush(self, timeout: float = 20.0) -> None:
-        """Deliver what is queued (used before the process exits)."""
+        """Deliver what is queued, including a message being sent (used before the process exits)."""
         if self._thread is None:
             while not self._queue.empty():
                 item = self._queue.get_nowait()
+                self._queue.task_done()
                 if item is not None:
                     self._deliver(item)
             return
+        # An empty queue is not enough: the worker may hold a dequeued message that is
+        # still being sent. unfinished_tasks only drops when task_done() runs after delivery.
         deadline = time.time() + timeout
-        while not self._queue.empty() and time.time() < deadline:
-            time.sleep(0.2)
+        while self._queue.unfinished_tasks and time.time() < deadline:
+            time.sleep(0.1)
 
     # ------------------------------------------------------------------ events
     def started(self, *, mode: str, account: Dict[str, Any], strategies: List[str]) -> None:
