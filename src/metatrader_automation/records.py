@@ -63,9 +63,28 @@ def _num(value: Any) -> Any:
         return value
 
 
+ROUND_FIELDS = ["ronda", "inicio_utc", "fin_utc", "dias", "saldo_inicial", "saldo_final", "cambio_pct", "saldo_max",
+                "saldo_min", "drawdown_max_pct", "operaciones", "ganadas", "neto", "motivo_fin"]
+
+
+def round_rows(rounds: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows = []
+    for r in rounds:
+        end_balance = r["end_balance"] if r.get("ended_at") else r["last_balance"]
+        end_time = r.get("ended_at")
+        days = ((end_time or datetime.now(timezone.utc).timestamp()) - r["started_at"]) / 86400
+        rows.append({"ronda": r["id"], "inicio_utc": utc_iso(r["started_at"]), "fin_utc": utc_iso(end_time) if end_time else "en curso",
+                     "dias": round(days, 1), "saldo_inicial": r["start_balance"], "saldo_final": end_balance,
+                     "cambio_pct": round((end_balance / r["start_balance"] - 1) * 100, 1) if r["start_balance"] else None,
+                     "saldo_max": r["peak_balance"], "saldo_min": r["low_balance"],
+                     "drawdown_max_pct": round(r["max_drawdown_pct"], 1), "operaciones": r["trades"], "ganadas": r["wins"],
+                     "neto": round(r["net"], 2), "motivo_fin": r.get("end_reason") or ""})
+    return rows
+
+
 def build_workbook(path: str, *, trades: Iterable[Dict[str, Any]], decisions: Iterable[Dict[str, Any]],
-                   period: str, start_balance: Optional[float]) -> str:
-    """Excel with Resumen, Operaciones, Decisiones and Saldo (with a line chart)."""
+                   period: str, start_balance: Optional[float], rounds: Optional[Iterable[Dict[str, Any]]] = None) -> str:
+    """Excel with Resumen, Operaciones, Decisiones, Saldo (with a line chart) and, when given, Rondas."""
     from openpyxl import Workbook
     from openpyxl.chart import LineChart, Reference
     from openpyxl.styles import Font, PatternFill
@@ -130,6 +149,9 @@ def build_workbook(path: str, *, trades: Iterable[Dict[str, Any]], decisions: It
         chart.title, chart.y_axis.title, chart.height, chart.width = "Saldo tras cada cierre", "USD", 8, 18
         chart.add_data(Reference(equity, min_col=2, min_row=1, max_row=len(balance_rows) + 1), titles_from_data=True)
         equity.add_chart(chart, "D2")
+
+    if rounds is not None:
+        sheet(wb.create_sheet("Rondas"), ROUND_FIELDS, round_rows(rounds))
 
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)

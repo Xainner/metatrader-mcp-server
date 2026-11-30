@@ -48,6 +48,8 @@ class RunnerConfig:
     llm: Optional[Dict[str, Any]] = None
     # {"enabled": true, "currencies": ["USD"], "impacts": ["High"], "before_minutes": 15, "after_minutes": 15, ...}
     news: Optional[Dict[str, Any]] = None
+    # Shadow mode only: trade a virtual account against live quotes ({"start_balance": 100, "contract_size": 100})
+    paper: Optional[Dict[str, Any]] = None
     strategies: List[Dict[str, Any]] = field(default_factory=lambda: [
         {"type": "asian_breakout"}, {"type": "donchian_trend"}, {"type": "ema_pullback"}])
 
@@ -77,6 +79,12 @@ class RunnerConfig:
             raise ValueError("min_lot_max_risk_pct must be in (0, 25]")
         if not 0 < self.risk.daily_loss_stop_pct <= 30.0:
             raise ValueError("daily_loss_stop_pct must be in (0, 30]")
+        if self.paper is not None:
+            if self.mode != "shadow":
+                raise ValueError("paper trading needs mode 'shadow'")
+            unknown = set(self.paper) - {"start_balance", "contract_size"}
+            if unknown:
+                raise ValueError(f"unknown paper settings {sorted(unknown)}")
         if self.news is not None:
             from .news import NewsFilter
 

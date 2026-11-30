@@ -4,6 +4,7 @@ Command line: ``python -m metatrader_automation <command>``.
     export-data  bars from the terminal to CSV (read-only)
     backtest     strategy on a CSV: metrics, walk-forward, random baseline
     lab          every candidate strategy against fixed pass criteria
+    round-close  close the current round of the demo account by hand
     check        connect and show what the runner would use (no orders)
     run          the runner loop (shadow or demo, per configuration)
     report       journal + broker deals per strategy
@@ -198,6 +199,24 @@ def cmd_notify_stop(args) -> int:
     return 0
 
 
+def cmd_round_close(args) -> int:
+    """Close the current round by hand (goal reached, pause...); the runner starts the next one."""
+    from .journal import Journal
+    from .notify import build_notifier
+    from .runner import Runner
+
+    cfg = RunnerConfig.load(args.config)
+    notifier = build_notifier({k: v for k, v in (cfg.notify or {}).items() if k != "heartbeat"} or None, label=cfg.symbol)
+    journal = Journal(cfg.journal_db)
+    try:
+        done = Runner(cfg, None, journal, strategies=[], notifier=notifier).end_round(args.reason)
+    finally:
+        journal.close()
+    notifier.flush()
+    print(json.dumps(done, default=str) if done else "no open round")
+    return 0
+
+
 def cmd_notify_setup(args) -> int:
     """Find the chat id from the messages sent to the bot, store it in the secrets file and send a test."""
     from .notify import TelegramClient
@@ -256,6 +275,11 @@ def main(argv=None) -> int:
     parser.add_argument("--log-file", default=None)
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("round-close", help="close the current round (the next pass starts a new one)")
+    p.add_argument("--config", default="runner-config.json")
+    p.add_argument("--reason", default="cierre manual")
+    p.set_defaults(func=cmd_round_close)
 
     p = sub.add_parser("lab", help="run the strategy lab: every candidate against fixed pass criteria")
     p.add_argument("--plan", required=True, help="JSON with data paths per timeframe and candidate specs")

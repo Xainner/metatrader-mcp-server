@@ -145,9 +145,12 @@ class Notifier:
 
     def __init__(self, client: Optional[TelegramClient], *, label: str = "XAUUSDm",
                  skip_summary_seconds: float = 3600.0, error_repeat_seconds: float = 900.0,
-                 heartbeat: Optional[SshHeartbeat] = None, start_thread: bool = True):
+                 heartbeat: Optional[SshHeartbeat] = None, start_thread: bool = True,
+                 signal_messages: bool = True):
         self.client = client
         self.label = label
+        # False: no per-signal messages (shadow/sent/skipped/filtered); closes, summaries and errors still go out.
+        self.signal_messages = signal_messages
         self.heartbeat = heartbeat
         self.skip_summary_seconds = skip_summary_seconds
         self.error_repeat_seconds = error_repeat_seconds
@@ -260,6 +263,8 @@ class Notifier:
                  risk_amount: Optional[float] = None, chart: Optional[Callable[[], Optional[str]]] = None) -> None:
         action = decision.get("action")
         sid, direction = decision.get("strategy_id"), decision.get("direction")
+        if not self.signal_messages and action in ("skipped", "shadow", "sent"):
+            return
         if action == "skipped":
             # Group by the reason's wording, not its numbers (spread values, losses...).
             reason = re.sub(r"\d+(?:\.\d+)?", "#", (decision.get("reason") or "").split(":")[0]).strip()
@@ -291,6 +296,8 @@ class Notifier:
 
     def filtered(self, candidate: Dict[str, Any], reason: str, *, chart: Optional[Callable[[], Optional[str]]] = None) -> None:
         """A signal the strategy dropped because its stop does not fit the account (or is mostly spread)."""
+        if not self.signal_messages:
+            return
         levels = (f"\nRef {candidate.get('reference_price'):.2f} · SL {candidate.get('stop_loss'):.2f}"
                   f" · TP {candidate.get('take_profit'):.2f}")
         why = esc(reason)
@@ -367,5 +374,6 @@ def build_notifier(settings: Optional[Dict[str, Any]], *, label: str) -> Notifie
         client = None
     hb = settings.get("heartbeat")
     heartbeat = SshHeartbeat(hb["ssh_host"], hb["path"], interval_seconds=hb.get("interval_seconds", 60)) if hb else None
-    return Notifier(client, label=label, heartbeat=heartbeat,
-                    skip_summary_seconds=float(settings.get("skip_summary_minutes", 60)) * 60)
+    return Notifier(client, label=settings.get("label") or label, heartbeat=heartbeat,
+                    skip_summary_seconds=float(settings.get("skip_summary_minutes", 60)) * 60,
+                    signal_messages=bool(settings.get("signal_messages", True)))

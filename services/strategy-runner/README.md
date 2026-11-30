@@ -88,3 +88,11 @@ Escribe `reports/lab/LAB.md`, `lab-ranking.csv` y `lab-results.json`. Conviene r
 ## Filtro de noticias
 
 `news` bloquea entradas nuevas alrededor de noticias de alto impacto (por defecto USD «High»: NFP, CPI, FOMC, etc.), de `before_minutes` antes a `after_minutes` después, y avisa por Telegram `announce_minutes` antes de cada una. Fuente: el calendario público de Forex Factory (`nfs.faireconomy.media/ff_calendar_thisweek.json`, solo la semana en curso), guardado en `cache_path` y refrescado como mucho cada `refresh_minutes`; si falla, se usa la caché. Sin calendario, `on_missing` decide: `allow` (sigue operando y avisa) o `block`. Las posiciones abiertas no se tocan: conservan su SL/TP del broker. El filtro no se puede probar en el backtest porque la fuente no da historial.
+
+## Rondas (cuenta demo)
+
+En modo `demo` el runner lleva rondas: cada intento que parte del mismo saldo. La ronda empieza con el saldo actual y termina cuando la cuenta recibe un depósito o retiro (operación de balance de MT5, p. ej. recargar la demo) o a mano con `metatrader-strategy-runner round-close --reason "meta alcanzada"`. De cada ronda se guarda saldo inicial y final, máximo, mínimo, drawdown máximo, operaciones, ganadas y neto; Telegram avisa al iniciar y al terminar, el resumen diario muestra la ronda en curso y el Excel semanal trae la hoja «Rondas».
+
+## Runner sombra con cuenta virtual
+
+Un segundo runner en modo `shadow` con `"paper": {"start_balance": 100}` opera una cuenta virtual contra las cotizaciones en vivo: abre una posición virtual por cada señal que habría enviado (volumen del preview, calculado sobre el saldo virtual) y la cierra cuando la cotización toca su SL o TP (al precio del nivel; las cotizaciones se leen en cada pase, cada ~10 s, así que un pico más corto puede no verse). Sirve para comparar en el mismo mercado otra variante de la estrategia sin enviar órdenes. Conviene darle su propio `journal_db`, `state_db`, id de estrategia y `notify.label`, sin `heartbeat`, y `notify.signal_messages: false` para no duplicar avisos de señales (sí avisa cierres virtuales y su resumen diario). `Start-Runner.ps1 -Name sombra -Config runner-config.shadow.json` lo arranca aparte.

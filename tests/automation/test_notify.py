@@ -55,7 +55,8 @@ def test_sent_order_is_announced(journal):
     n = _notifier()
     _runner(journal, FakeBroker(bars), n, mode="demo").run_once(_now(bars))
     n.flush()
-    assert "Orden done" in n.client.texts[0] and "always_buy:XAUUSDm" in n.client.texts[0]
+    order = next(t for t in n.client.texts if "Orden done" in t)
+    assert "always_buy:XAUUSDm" in order
 
 
 def test_skips_are_grouped_without_numbers(journal):

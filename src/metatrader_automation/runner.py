@@ -43,6 +43,7 @@ from .records import DEAL_REASONS, Records, utc_iso
 from .strategies import Candidate, Strategy
 
 DEAL_EXIT_ENTRIES = (1, 2, 3)   # DEAL_ENTRY_OUT, INOUT, OUT_BY
+DEAL_TYPE_BALANCE = 2           # deposit or withdrawal (a demo refill)
 
 
 def round_to_tick(price: float, tick: Optional[float]) -> float:
@@ -89,15 +90,23 @@ class Runner:
         self._llm = None
         self._prepared: Dict[str, Any] = {}   # strategy_id -> prepared bars of the current evaluation
         self.news = NewsFilter.from_dict(config.news)
+        self.paper = config.paper
 
     # ------------------------------------------------------------------
     def run_once(self, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
         """One pass over every strategy. Returns the decisions taken in this pass."""
         now = now or datetime.now(timezone.utc)
         account = self.broker.account()
-        self.last_account = account
         if self.cfg.mode == "demo" and account.get("mode") != "demo":
             raise RuntimeError(f"account mode is {account.get('mode')!r}: the runner only sends orders on demo accounts")
+        if self.paper is not None:
+            account = self._paper_pass(account)
+        self.last_account = account
+        if self.cfg.mode == "demo":
+            try:
+                self._rounds(now, account)
+            except Exception:  # bookkeeping must never stop trading
+                logger.exception("round tracking failed")
         if self.cfg.mode == "demo" and account.get("algo_trading") is False:
             self.notifier.error("Algo Trading está desactivado en MT5: el runner no puede enviar órdenes. "
                                 "Actívalo con el botón Algo Trading del terminal.")
@@ -130,6 +139,82 @@ class Runner:
                 logger.exception("%s failed", step.__name__)
         self.last_pass_at = time.time()
         return decisions
+
+    # ------------------------------------------------------------------ rounds
+    def _rounds(self, now: datetime, account: Dict[str, Any]) -> None:
+        """Track attempts from the same starting balance: a deposit or withdrawal ends the round."""
+        balance = float(account["balance"])
+        current = self.journal.current_round()
+        deals = self.broker.deals(now - timedelta(days=3)) or []
+        ops = [d for d in deals if int(d.get("type", -1)) == DEAL_TYPE_BALANCE]
+        last = self.journal.get("last_balance_deal_ticket")
+        newest = max((int(d.get("ticket", 0)) for d in ops), default=0)
+        if last is None:
+            self.journal.put("last_balance_deal_ticket", str(newest))
+        else:
+            fresh = [d for d in ops if int(d.get("ticket", 0)) > int(last)]
+            if fresh:
+                self.journal.put("last_balance_deal_ticket", str(newest))
+                if current is not None:
+                    amount = sum(float(d.get("profit", 0) or 0) for d in fresh)
+                    self.end_round("recarga" if amount > 0 else "retiro", note=f"{amount:+.2f} USD")
+                    current = None
+        if current is None:
+            current = self.journal.start_round(balance)
+            self.notifier.post(f"🔄 <b>Ronda {current['id']} iniciada</b> · saldo {balance:.2f} USD\n"
+                               f"Estrategias: {', '.join(esc(s.strategy_id) for s in self.strategies)}")
+            return
+        self.journal.round_balance(current["id"], balance)
+
+    def end_round(self, reason: str, note: str = "") -> Optional[Dict[str, Any]]:
+        """Close the open round and announce it; the next pass starts a new one with the then balance."""
+        current = self.journal.current_round()
+        if current is None:
+            return None
+        done = self.journal.end_round(current["id"], reason)
+        days = (done["ended_at"] - done["started_at"]) / 86400
+        change = done["end_balance"] - done["start_balance"]
+        pct = change / done["start_balance"] * 100 if done["start_balance"] else 0.0
+        self.notifier.post(
+            f"🏁 <b>Ronda {done['id']} terminada</b> ({esc(reason)}{' ' + esc(note) if note else ''})\n"
+            f"{done['start_balance']:.2f} → {done['end_balance']:.2f} USD ({change:+.2f}, {pct:+.1f}%) en {days:.1f} días\n"
+            f"{done['trades']} operaciones, {done['wins']} ganadas · máx {done['peak_balance']:.2f} · "
+            f"mín {done['low_balance']:.2f} · drawdown máx {done['max_drawdown_pct']:.1f}%")
+        return done
+
+    # ------------------------------------------------------------------ paper trading (shadow)
+    def _paper_start(self) -> float:
+        return float((self.paper or {}).get("start_balance", 100.0))
+
+    def _paper_pass(self, account: Dict[str, Any]) -> Dict[str, Any]:
+        """Close virtual positions whose stop or target the live quote reached; return the virtual account."""
+        contract = float(self.paper.get("contract_size", 100.0))
+        balance = float(self.journal.get("paper_balance") or self._paper_start())
+        positions = self.journal.paper_positions()
+        quote = self.broker.quote(self.cfg.symbol) if positions else None
+        unrealized = 0.0
+        for p in positions:
+            buy = p["direction"] == "BUY"
+            price = quote["bid"] if buy else quote["ask"]          # a BUY closes at the bid, a SELL at the ask
+            hit = None
+            if buy and price <= p["stop_loss"] or not buy and price >= p["stop_loss"]:
+                hit = ("SL", p["stop_loss"])
+            elif buy and price >= p["take_profit"] or not buy and price <= p["take_profit"]:
+                hit = ("TP", p["take_profit"])
+            sign = 1 if buy else -1
+            if hit is None:
+                unrealized += sign * (price - p["entry_price"]) * contract * p["volume"]
+                continue
+            reason, level = hit
+            pnl = round(sign * (level - p["entry_price"]) * contract * p["volume"], 2)
+            balance = round(balance + pnl, 2)
+            self.journal.close_paper(p["id"], exit_price=level, reason=reason, pnl=pnl)
+            self.journal.put("paper_balance", str(balance))
+            r = abs(p["entry_price"] - p["stop_loss"])
+            r_multiple = round(sign * (level - p["entry_price"]) / r, 2) if r else None
+            deal = {"profit": pnl, "commission": 0, "swap": 0, "volume": p["volume"], "price": level, "time": time.time()}
+            self.notifier.closed(deal, f"{p['strategy_id']} (virtual)", balance, r_multiple=r_multiple, reason=reason)
+        return dict(account, balance=balance, equity=round(balance + unrealized, 2), real_balance=account.get("balance"))
 
     # ------------------------------------------------------------------ news
     def _news_pass(self, now: datetime) -> None:
@@ -223,6 +308,9 @@ class Runner:
                                         exit_time=pd.Timestamp(self._deal_utc(deal), unit="s", tz="UTC"),
                                         name=f"closed_{position}", fetch=True,
                                         subtitle=f"{sid} · cierre por {reason or '?'} · neto {net:+.2f}")
+        current = self.journal.current_round() if self.cfg.mode == "demo" else None
+        if current is not None:
+            self.journal.round_trade(current["id"], net)
         self.notifier.closed(deal, sid, balance, r_multiple=r_multiple, reason=reason, chart=chart)
 
     def _sent_decision(self, sid: str, position: int, opening: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -356,6 +444,17 @@ class Runner:
             lines.append(f"• {esc(sid)}: " + ", ".join(parts))
         if not per:
             lines.append("Sin señales ese día.")
+        current = self.journal.current_round() if self.cfg.mode == "demo" else None
+        if current is not None:
+            days = (now.timestamp() - current["started_at"]) / 86400
+            lines.append(f"🔄 Ronda {current['id']}: día {days:.0f}, empezó con {current['start_balance']:.2f}, "
+                         f"máx {current['peak_balance']:.2f}, {current['trades']} operaciones, "
+                         f"drawdown máx {current['max_drawdown_pct']:.1f}%")
+        if self.paper is not None:
+            closed_paper = [p for p in self.journal.paper_positions(open_only=False) if p["closed_at"]]
+            wins = sum(1 for p in closed_paper if (p["pnl"] or 0) > 0)
+            lines.append(f"📝 Cuenta virtual: {account.get('balance', 0):.2f} (empezó con {self._paper_start():.2f}) · "
+                         f"{len(closed_paper)} cerradas, {wins} ganadas")
         self.notifier.daily_summary("\n".join(lines))
         self.journal.put("daily_summary_day", yesterday)
         if per or closed:
@@ -393,11 +492,13 @@ class Runner:
                          for d in reversed(raw) if d["action"] != J.SIGNAL]
             path = str(self.reports_dir / f"semana_{week}.xlsx")
             start_balance = self.journal.day(start.date().isoformat()).get("start_balance")
+            rounds = self.journal.rounds() if self.cfg.mode == "demo" else None
 
             def build_xlsx() -> str:
                 from .records import build_workbook
 
-                return build_workbook(path, trades=trades, decisions=decisions, period=period, start_balance=start_balance)
+                return build_workbook(path, trades=trades, decisions=decisions, period=period, start_balance=start_balance,
+                                      rounds=rounds)
             self.notifier.post_media("document", f"📒 <b>Registro semanal</b> {period}\n"
                                                  f"{len(trades)} operaciones cerradas · {len(decisions)} decisiones", build_xlsx)
         points = [(pd.Timestamp(t["close_time_utc"], tz="UTC"), float(t["balance_after"]))
@@ -527,12 +628,15 @@ class Runner:
             if reason:
                 return self._record(c, J.SKIPPED, reason)
 
-        positions = self.broker.own_positions(symbol, c.strategy_id)
+        if self.paper is not None:
+            positions = self.journal.paper_positions(strategy_id=c.strategy_id)
+        else:
+            positions = self.broker.own_positions(symbol, c.strategy_id)
         if positions is None:
             return self._record(c, J.SKIPPED, "open positions could not be read")
         if positions:
             return self._record(c, J.SKIPPED, f"strategy already has {len(positions)} open position(s)")
-        if account.get("margin_mode") != "hedging":
+        if self.paper is None and account.get("margin_mode") != "hedging":
             # Netting keeps one position per symbol: a new order would merge into (or
             # reverse) another strategy's or a manual position and replace its SL/TP.
             others = self.broker.symbol_positions(symbol)
@@ -571,6 +675,10 @@ class Runner:
 
         request_id = f"{c.strategy_id}:{symbol}:{c.bar_time.strftime('%Y%m%dT%H%M')}:{c.direction}"
         if self.cfg.mode == "shadow":
+            if self.paper is not None:
+                self.journal.open_paper(strategy_id=c.strategy_id, direction=c.direction, volume=float(data.get("volume") or 0),
+                                        entry_price=entry, stop_loss=c.stop_loss, take_profit=c.take_profit,
+                                        request_id=request_id)
             return self._record(c, J.SHADOW, f"would send {data.get('volume')} lots, risk {risk_amount}",
                                 request_id=request_id, result=_summary(preview))
 
