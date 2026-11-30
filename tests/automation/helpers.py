@@ -28,9 +28,10 @@ def bars_from_ohlc(rows: List[tuple], *, start: str = "2026-01-05 08:00", freq: 
 
 class FakeBroker(Broker):
     def __init__(self, bars: pd.DataFrame, *, mode: str = "demo", balance: float = 10_000.0,
-                 equity: Optional[float] = None, bid: float = 2000.0, ask: float = 2000.2):
+                 equity: Optional[float] = None, bid: float = 2000.0, ask: float = 2000.2,
+                 margin_mode: str = "hedging"):
         self.bars = bars
-        self.acct = {"mode": mode, "login": 1, "server": "Fake-Demo", "balance": balance,
+        self.acct = {"mode": mode, "margin_mode": margin_mode, "login": 1, "server": "Fake-Demo", "balance": balance,
                      "equity": balance if equity is None else equity, "currency": "USD"}
         self.bid, self.ask = bid, ask
         self.positions: Dict[str, List[Dict[str, Any]]] = {}
@@ -49,6 +50,9 @@ class FakeBroker(Broker):
 
     def own_positions(self, symbol, strategy_id):
         return list(self.positions.get(strategy_id, []))
+
+    def symbol_positions(self, symbol):
+        return [p for items in self.positions.values() for p in items]
 
     def preview(self, **kwargs):
         self.previews.append(kwargs)

@@ -145,3 +145,19 @@ def test_preview_rejection_is_journaled(journal):
     assert broker.orders == []
     actions = [d["action"] for d in journal.decisions()]
     assert actions == ["rejected", "signal"]
+
+
+def test_netting_blocks_entry_when_symbol_has_any_position(journal):
+    bars = _bars()
+    broker = FakeBroker(bars, margin_mode="netting")
+    broker.positions["other_strategy"] = [{"ticket": 9, "magic": 123}]
+    out = _runner(journal, broker, mode="demo").run_once(_now(bars))
+    assert out[0]["action"] == "skipped" and "netting account" in out[0]["reason"]
+    assert broker.orders == []
+
+
+def test_netting_without_positions_sends(journal):
+    bars = _bars()
+    broker = FakeBroker(bars, margin_mode="netting")
+    out = _runner(journal, broker, mode="demo").run_once(_now(bars))
+    assert out[0]["action"] == "sent"

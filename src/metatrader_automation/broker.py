@@ -18,6 +18,9 @@ from .data import bars_from_rows
 
 logger = logging.getLogger(__name__)
 
+# ACCOUNT_MARGIN_MODE_RETAIL_NETTING = 0, EXCHANGE = 1, RETAIL_HEDGING = 2
+MARGIN_MODES = {0: "netting", 1: "exchange", 2: "hedging"}
+
 
 class Broker:
     """Interface the runner needs. All prices are the broker's; times are UTC."""
@@ -37,6 +40,10 @@ class Broker:
         """Open positions with the strategy magic, or None if they cannot be read."""
         raise NotImplementedError
 
+    def symbol_positions(self, symbol: str) -> Optional[List[Dict[str, Any]]]:
+        """Every open position of the symbol (any magic), or None if they cannot be read."""
+        raise NotImplementedError
+
     def preview(self, **kwargs) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -54,6 +61,7 @@ class MT5Broker(Broker):
         info = self.client.account.get_account_info()
         return {
             "mode": self.client.account.get_account_type(),
+            "margin_mode": MARGIN_MODES.get(info.get("margin_mode"), f"unknown ({info.get('margin_mode')})"),
             "login": info.get("login"), "server": info.get("server"),
             "balance": float(info.get("balance", 0.0)), "equity": float(info.get("equity", 0.0)),
             "currency": info.get("currency"),
@@ -79,6 +87,13 @@ class MT5Broker(Broker):
         return {"bid": bid, "ask": ask, "spread_points": spread, "time": price.get("time")}
 
     def own_positions(self, symbol: str, strategy_id: str) -> Optional[List[Dict[str, Any]]]:
+        positions = self.symbol_positions(symbol)
+        if positions is None:
+            return None
+        magic = strategy_magic(strategy_id)
+        return [p for p in positions if int(p.get("magic", 0) or 0) == magic]
+
+    def symbol_positions(self, symbol: str) -> Optional[List[Dict[str, Any]]]:
         # Read the terminal directly: the DataFrame helpers turn an unreadable
         # listing (None) into an empty one, which must not look like "no positions".
         import MetaTrader5 as mt5
@@ -87,8 +102,7 @@ class MT5Broker(Broker):
         if positions is None:
             logger.warning("positions of %s could not be read: %s", symbol, mt5.last_error())
             return None
-        magic = strategy_magic(strategy_id)
-        return [p._asdict() for p in positions if int(getattr(p, "magic", 0) or 0) == magic]
+        return [p._asdict() for p in positions]
 
     def deals(self, since: datetime, until: Optional[datetime] = None) -> Optional[List[Dict[str, Any]]]:
         """Deals in the account history (all magics), or None if they cannot be read."""

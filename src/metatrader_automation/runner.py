@@ -138,6 +138,15 @@ class Runner:
             return self._record(c, J.SKIPPED, "open positions could not be read")
         if positions:
             return self._record(c, J.SKIPPED, f"strategy already has {len(positions)} open position(s)")
+        if account.get("margin_mode") != "hedging":
+            # Netting keeps one position per symbol: a new order would merge into (or
+            # reverse) another strategy's or a manual position and replace its SL/TP.
+            others = self.broker.symbol_positions(symbol)
+            if others is None:
+                return self._record(c, J.SKIPPED, "open positions could not be read")
+            if others:
+                return self._record(c, J.SKIPPED, f"{account.get('margin_mode')} account: {symbol} already has a position "
+                                                  f"(magic {others[0].get('magic')}); an order would merge with it")
 
         day_start = pd.Timestamp(now).normalize().timestamp()
         entries = self.journal.entries_since(c.strategy_id, symbol, day_start, mode=self.cfg.mode)
