@@ -61,14 +61,15 @@ def render_trade_chart(prepared: pd.DataFrame, *, path: str, title: str, directi
     ax.fill_between([start, end], entry, stop_loss, color=risk_color, alpha=0.12)
     for level, color, label in ((entry, ENTRY, "Entrada"), (stop_loss, STOP, "SL"), (take_profit, TARGET, "TP")):
         ax.axhline(level, color=color, linewidth=1.2, linestyle="--" if label != "Entrada" else "-")
-        ax.text(end + 0.3, level, f" {label} {level:.2f}", color=color, va="center", fontsize=8.5)
+        ax.text(end + 0.3, level, f"{label} {level:.2f}", color=color, va="center", fontsize=8.5, zorder=6,
+                bbox={"facecolor": BG, "edgecolor": "none", "pad": 1.5})
     if signal_time is not None:
         ax.annotate("▲" if direction == "BUY" else "▼", (start, df["low"].iloc[start] if direction == "BUY" else df["high"].iloc[start]),
                     color=ENTRY, ha="center", va="top" if direction == "BUY" else "bottom", fontsize=13)
     if exit_price is not None:
         xe = pos(exit_time) if exit_time is not None else len(df) - 1
         ax.scatter([xe], [exit_price], color=EXIT, s=60, zorder=5, label=f"Salida {exit_price:.2f}")
-    ax.set_xlim(-1, end + 6)
+    ax.set_xlim(-1, end + max(10, len(df) // 7))
     lows = [df["low"].min(), stop_loss, take_profit, entry]
     highs = [df["high"].max(), stop_loss, take_profit, entry]
     pad = (max(highs) - min(lows)) * 0.06 or 1.0
@@ -80,9 +81,9 @@ def render_trade_chart(prepared: pd.DataFrame, *, path: str, title: str, directi
     ax.grid(color=GRID, linewidth=0.6)
     for spine in ax.spines.values():
         spine.set_color(GRID)
-    ax.set_title(title, color=FG, fontsize=11, loc="left")
+    ax.set_title(title, color=FG, fontsize=11, loc="left", pad=20 if subtitle else 6)
     if subtitle:
-        ax.text(0, 1.01, subtitle, transform=ax.transAxes, color="#8a93a6", fontsize=8.5, va="bottom")
+        ax.text(0, 1.012, subtitle, transform=ax.transAxes, color="#8a93a6", fontsize=8.5, va="bottom")
     if overlays or exit_price is not None:
         leg = ax.legend(loc="upper left", fontsize=7.5, facecolor=BG, edgecolor=GRID)
         for text in leg.get_texts():
