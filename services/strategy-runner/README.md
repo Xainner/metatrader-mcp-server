@@ -84,3 +84,7 @@ metatrader-strategy-runner lab --plan lab-plan.json --config runner-config.json 
 Escribe `reports/lab/LAB.md`, `lab-ranking.csv` y `lab-results.json`. Conviene repetirlo con datos frescos cada mes y antes de cambiar la lista de estrategias del runner.
 
 `lab-plan-intraday.json` prueba candidatas M1/M5 para la cuenta de 100 USD (`orb_breakout`, `vwap_pullback` y variantes intradía). En estas estrategias `max_stop` (USD por onza) descarta señales cuyo stop no cabe en la cuenta: con 0.01 lote (1 onza) es la pérdida en USD del lote mínimo, así que 8 equivale al 8% de 100 USD. `min_stop` descarta stops que serían casi solo spread. MT5 entrega como máximo 100000 velas por exportación (unos 3.5 meses en M1); para más historia hay que subir «Máx. barras en el gráfico» en el terminal.
+
+## Filtro de noticias
+
+`news` bloquea entradas nuevas alrededor de noticias de alto impacto (por defecto USD «High»: NFP, CPI, FOMC, etc.), de `before_minutes` antes a `after_minutes` después, y avisa por Telegram `announce_minutes` antes de cada una. Fuente: el calendario público de Forex Factory (`nfs.faireconomy.media/ff_calendar_thisweek.json`, solo la semana en curso), guardado en `cache_path` y refrescado como mucho cada `refresh_minutes`; si falla, se usa la caché. Sin calendario, `on_missing` decide: `allow` (sigue operando y avisa) o `block`. Las posiciones abiertas no se tocan: conservan su SL/TP del broker. El filtro no se puede probar en el backtest porque la fuente no da historial.

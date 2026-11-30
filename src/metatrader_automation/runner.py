@@ -37,6 +37,7 @@ from . import journal as J
 from .broker import Broker
 from .config import RunnerConfig
 from .journal import Journal
+from .news import NewsFilter
 from .notify import NullNotifier, Notifier, esc
 from .records import DEAL_REASONS, Records, utc_iso
 from .strategies import Candidate, Strategy
@@ -87,6 +88,7 @@ class Runner:
         self.llm_settings = config.llm
         self._llm = None
         self._prepared: Dict[str, Any] = {}   # strategy_id -> prepared bars of the current evaluation
+        self.news = NewsFilter.from_dict(config.news)
 
     # ------------------------------------------------------------------
     def run_once(self, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
@@ -111,6 +113,7 @@ class Runner:
                 self.notifier.halted(reason)
                 state = self.journal.day(day)
 
+        self._news_pass(now)
         decisions = []
         for strategy in self.strategies:
             try:
@@ -127,6 +130,30 @@ class Runner:
                 logger.exception("%s failed", step.__name__)
         self.last_pass_at = time.time()
         return decisions
+
+    # ------------------------------------------------------------------ news
+    def _news_pass(self, now: datetime) -> None:
+        """Refresh the calendar (cached, at most hourly) and announce upcoming high-impact events once."""
+        if self.news is None:
+            return
+        try:
+            self.news.refresh()
+        except Exception:
+            logger.exception("news calendar refresh failed")
+        if not self.news.available:
+            action = "sin entradas" if self.news.on_missing == "block" else "se sigue operando sin filtro"
+            self.notifier.error(f"Calendario de noticias no disponible ({self.news.last_error}); {action}.")
+            return
+        for event in self.news.upcoming(now, self.news.announce_minutes):
+            key = f"news_notice:{event.time:%Y%m%dT%H%M}:{event.title}"
+            if self.journal.get(key):
+                continue
+            start = event.time - timedelta(minutes=self.news.before_minutes)
+            end = event.time + timedelta(minutes=self.news.after_minutes)
+            self.notifier.post(f"📰 <b>Noticia de alto impacto</b> · {esc(event.title)} ({esc(event.country)}) "
+                               f"a las {event.time:%H:%M} UTC\nSin entradas nuevas de {start:%H:%M} a {end:%H:%M} UTC. "
+                               f"Las posiciones abiertas mantienen su SL/TP.")
+            self.journal.put(key, "1")
 
     # ------------------------------------------------------------------ reporting
     def _magics(self) -> Dict[int, str]:
@@ -483,6 +510,10 @@ class Runner:
         reason = self.cfg.filters.check(close_time, quote.get("spread_points"))
         if reason:
             return self._record(c, J.SKIPPED, reason)
+        if self.news is not None:
+            reason = self.news.check(pd.Timestamp(now).to_pydatetime())
+            if reason:
+                return self._record(c, J.SKIPPED, reason)
 
         positions = self.broker.own_positions(symbol, c.strategy_id)
         if positions is None:

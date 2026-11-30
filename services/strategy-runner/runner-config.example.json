@@ -55,6 +55,17 @@
     "daily": true,
     "weekly": true
   },
+  "news": {
+    "enabled": true,
+    "currencies": ["USD"],
+    "impacts": ["High"],
+    "before_minutes": 15,
+    "after_minutes": 15,
+    "announce_minutes": 60,
+    "refresh_minutes": 60,
+    "on_missing": "allow",
+    "cache_path": "data/news-calendar.json"
+  },
   "strategies": [
     {
       "type": "asian_breakout"

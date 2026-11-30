@@ -45,6 +45,8 @@ class RunnerConfig:
     reports: Optional[Dict[str, Any]] = None
     # {"secrets_file", "model", "base_url", "timeout_seconds", "daily": true, "weekly": true}; reports only
     llm: Optional[Dict[str, Any]] = None
+    # {"enabled": true, "currencies": ["USD"], "impacts": ["High"], "before_minutes": 15, "after_minutes": 15, ...}
+    news: Optional[Dict[str, Any]] = None
     strategies: List[Dict[str, Any]] = field(default_factory=lambda: [
         {"type": "asian_breakout"}, {"type": "donchian_trend"}, {"type": "ema_pullback"}])
 
@@ -72,6 +74,10 @@ class RunnerConfig:
             raise ValueError("min_lot_max_risk_pct must be in (0, 10]")
         if not 0 < self.risk.daily_loss_stop_pct <= 30.0:
             raise ValueError("daily_loss_stop_pct must be in (0, 30]")
+        if self.news is not None:
+            from .news import NewsFilter
+
+            NewsFilter.from_dict(self.news)   # raises on unknown keys or values
         if self.risk.core.get("allow_live_trading"):
             raise ValueError("the runner never enables live trading; remove risk.core.allow_live_trading")
         ids = [s.strategy_id for s in self.build_strategies()]
