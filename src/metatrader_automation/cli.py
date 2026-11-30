@@ -39,8 +39,15 @@ def _parse_date(text: str) -> datetime:
 
 
 def _client(cfg: RunnerConfig):
+    import MetaTrader5 as mt5
+
     from metatrader_client import MT5Client
 
+    # Attach to the terminal's logged-in session without credentials (like the
+    # demo adapter); the client then finds it initialized and does not log in.
+    args = [cfg.terminal_path] if cfg.terminal_path else []
+    if not mt5.initialize(*args, timeout=15000):
+        raise RuntimeError(f"MetaTrader 5 terminal not reachable: {mt5.last_error()}")
     config = {"risk": cfg.core_risk()}
     if cfg.terminal_path:
         config["path"] = cfg.terminal_path

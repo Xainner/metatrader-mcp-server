@@ -44,3 +44,6 @@ Thumbs.db
 /tests/reports/*.md
 
 .pypirc
+# Local strategy runner data and reports
+data/
+reports/
