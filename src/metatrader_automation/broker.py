@@ -65,8 +65,13 @@ class MT5Broker(Broker):
         self._point: Dict[str, float] = {}
 
     def account(self) -> Dict[str, Any]:
+        import MetaTrader5 as mt5
+
         info = self.client.account.get_account_info()
+        terminal = mt5.terminal_info()
         return {
+            # The terminal's "Algo Trading" button and the API switch; without them order_send fails (10027).
+            "algo_trading": None if terminal is None else bool(terminal.trade_allowed and not terminal.tradeapi_disabled),
             "mode": self.client.account.get_account_type(),
             "margin_mode": MARGIN_MODES.get(info.get("margin_mode"), f"unknown ({info.get('margin_mode')})"),
             "login": info.get("login"), "server": info.get("server"),

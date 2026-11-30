@@ -188,3 +188,12 @@ def test_small_account_without_cap_rejects(journal):
     broker.min_lot_loss = 5.0
     out = _runner(journal, broker, mode="demo").run_once(_now(bars))
     assert out[0]["action"] == "rejected" and "minimum volume" in out[0]["reason"]
+
+
+def test_demo_skips_when_algo_trading_is_off(journal):
+    bars = _bars()
+    broker = FakeBroker(bars)
+    broker.acct["algo_trading"] = False
+    out = _runner(journal, broker, mode="demo").run_once(_now(bars))
+    assert out[0]["action"] == "skipped" and "Algo Trading" in out[0]["reason"]
+    assert broker.orders == []

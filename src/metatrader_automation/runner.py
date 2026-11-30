@@ -71,6 +71,9 @@ class Runner:
         self.last_account = account
         if self.cfg.mode == "demo" and account.get("mode") != "demo":
             raise RuntimeError(f"account mode is {account.get('mode')!r}: the runner only sends orders on demo accounts")
+        if self.cfg.mode == "demo" and account.get("algo_trading") is False:
+            self.notifier.error("Algo Trading está desactivado en MT5: el runner no puede enviar órdenes. "
+                                "Actívalo con el botón Algo Trading del terminal.")
         day = now.date().isoformat()
         self.journal.start_day(day, account["balance"])
         state = self.journal.day(day)
@@ -254,6 +257,9 @@ class Runner:
         if abs(entry - c.stop_loss) > risk.max_chase_ratio * c.risk_distance:
             return self._record(c, J.SKIPPED, f"price moved: stop distance {abs(entry - c.stop_loss):.3f} "
                                               f"> {risk.max_chase_ratio} x {c.risk_distance:.3f}")
+
+        if self.cfg.mode == "demo" and account.get("algo_trading") is False:
+            return self._record(c, J.SKIPPED, "Algo Trading disabled in the MT5 terminal")
 
         risk_amount = round(account["balance"] * risk.risk_pct_per_trade / 100.0, 2)
         preview = self.broker.preview(symbol=symbol, type=c.direction, risk_amount=risk_amount,
