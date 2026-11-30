@@ -17,12 +17,18 @@ Execution model (stated so results can be judged):
   spread and the optional commission. Money figures compound
   ``risk_pct`` of equity per trade; lot rounding, swaps and slippage beyond
   the bar spread are not modelled.
+- With an :class:`AccountModel`, the run also trades a simulated account in
+  money: real lot sizes (minimum and step), the optional minimum-lot
+  fallback with its risk cap, and a stop when the balance falls to the ruin
+  level. Trades the account cannot size are skipped, which can change the
+  following entries. Margin and swaps are not modelled.
 """
 
+import math
 import random
 from datetime import timedelta
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -40,6 +46,33 @@ class CostModel:
 
 
 @dataclass
+class AccountModel:
+    initial_balance: float = 100.0
+    risk_pct: float = 2.0                         # target loss at the stop, % of balance
+    min_lot: float = 0.01
+    lot_step: float = 0.01
+    max_lot: Optional[float] = None
+    min_lot_max_risk_pct: Optional[float] = None  # trade the minimum lot when its loss at the stop fits this cap
+    ruin_balance_pct: float = 20.0                # stop trading below this % of the initial balance
+
+    def size(self, balance: float, loss_per_lot: float) -> Tuple[float, Optional[str]]:
+        """Volume for a trade whose loss at the stop is ``loss_per_lot`` per lot, or (0, reason)."""
+        if loss_per_lot <= 0:
+            return 0.0, "invalid stop distance"
+        steps = math.floor(balance * self.risk_pct / 100.0 / loss_per_lot / self.lot_step + 1e-9)
+        volume = round(steps * self.lot_step, 8)
+        if volume < self.min_lot - 1e-12:
+            min_loss = loss_per_lot * self.min_lot
+            if self.min_lot_max_risk_pct is not None and min_loss <= balance * self.min_lot_max_risk_pct / 100.0:
+                volume = self.min_lot
+            else:
+                return 0.0, "minimum lot too risky"
+        if self.max_lot is not None:
+            volume = min(volume, self.max_lot)
+        return volume, None
+
+
+@dataclass
 class Trade:
     strategy_id: str
     direction: str
@@ -53,6 +86,10 @@ class Trade:
     exit_reason: str = ""
     r_multiple: float = 0.0
     bars_held: int = 0
+    volume: float = 0.0
+    pnl: float = 0.0
+    risk_pct_of_balance: float = 0.0
+    balance_after: float = 0.0
 
 
 @dataclass
@@ -75,7 +112,8 @@ class BacktestResult:
 def run_backtest(strategy: Strategy, bars: pd.DataFrame, *, costs: Optional[CostModel] = None,
                  filters: Optional[EntryFilters] = None, max_trades_per_day: int = 1,
                  max_bars_in_trade: Optional[int] = None, risk_pct: float = 0.5,
-                 signals: Optional[List[Optional[Candidate]]] = None) -> BacktestResult:
+                 signals: Optional[List[Optional[Candidate]]] = None,
+                 account: Optional[AccountModel] = None) -> BacktestResult:
     """Simulate ``strategy`` on ``bars`` (closed bars, UTC index, ascending)."""
     costs = costs or CostModel()
     filters = filters or EntryFilters()
@@ -99,9 +137,11 @@ def run_backtest(strategy: Strategy, bars: pd.DataFrame, *, costs: Optional[Cost
     trades_per_day: Dict[Any, int] = {}
     position: Optional[Dict[str, Any]] = None
     slip = costs.extra_slippage_points * costs.point
+    balance = account.initial_balance if account else 0.0
+    ruined_at: Optional[str] = None
 
     def close_position(k: int, price: float, reason: str) -> None:
-        nonlocal position
+        nonlocal position, balance, ruined_at
         pos = position
         direction = 1 if pos["direction"] == "BUY" else -1
         risk = abs(pos["entry"] - pos["stop"])
@@ -114,6 +154,14 @@ def run_backtest(strategy: Strategy, bars: pd.DataFrame, *, costs: Optional[Cost
         trade.exit_reason = reason
         trade.r_multiple = float(gross_r - commission_r)
         trade.bars_held = k - pos["entry_index"] + 1
+        if account:
+            volume = pos["volume"]
+            trade.pnl = round((price - pos["entry"]) * direction * costs.contract_size * volume
+                              - costs.commission_per_lot * volume, 2)
+            balance = round(balance + trade.pnl, 2)
+            trade.balance_after = balance
+            if ruined_at is None and balance <= account.initial_balance * account.ruin_balance_pct / 100.0:
+                ruined_at = index[k].isoformat()
         result.trades.append(trade)
         position = None
 
@@ -142,7 +190,7 @@ def run_backtest(strategy: Strategy, bars: pd.DataFrame, *, costs: Optional[Cost
                 close_position(i, exit_price, "time")
 
         # 2) Evaluate a new signal on the close of bar i; fill at the open of bar i + 1.
-        if position is not None or i + 1 >= n:
+        if position is not None or i + 1 >= n or ruined_at is not None:
             continue
         candidate = signals[i] if signals is not None else strategy.evaluate_at(prepared, i)
         if candidate is None:
@@ -159,6 +207,10 @@ def run_backtest(strategy: Strategy, bars: pd.DataFrame, *, costs: Optional[Cost
                 else candidate.take_profit < fill < candidate.stop_loss
             if not ok:
                 reason = "fill beyond stop or target"
+        volume = 0.0
+        if reason is None and account:
+            loss_per_lot = abs(fill - candidate.stop_loss) * costs.contract_size + costs.commission_per_lot
+            volume, reason = account.size(balance, loss_per_lot)
         if reason is not None:
             key = reason.split(" ")[0] if reason.startswith("spread") else reason
             skipped[key] = skipped.get(key, 0) + 1
@@ -166,11 +218,15 @@ def run_backtest(strategy: Strategy, bars: pd.DataFrame, *, costs: Optional[Cost
         trades_per_day[day] = trades_per_day.get(day, 0) + 1
         position = {
             "direction": candidate.direction, "entry": fill, "stop": candidate.stop_loss,
-            "target": candidate.take_profit, "entry_index": i + 1,
+            "target": candidate.take_profit, "entry_index": i + 1, "volume": volume,
             "trade": Trade(strategy_id=candidate.strategy_id, direction=candidate.direction,
                            signal_time=index[i].isoformat(), entry_time=index[i + 1].isoformat(),
-                           entry_price=float(fill), stop_loss=candidate.stop_loss, take_profit=candidate.take_profit),
+                           entry_price=float(fill), stop_loss=candidate.stop_loss, take_profit=candidate.take_profit,
+                           volume=volume),
         }
+        if account:
+            loss = abs(fill - candidate.stop_loss) * costs.contract_size * volume
+            position["trade"].risk_pct_of_balance = round(loss / balance * 100.0, 2) if balance > 0 else 0.0
         # The fill bar itself can hit stop or target: re-run management for bar i + 1 on the next loop.
 
     if position is not None:
@@ -180,7 +236,38 @@ def run_backtest(strategy: Strategy, bars: pd.DataFrame, *, costs: Optional[Cost
 
     result.skipped = skipped
     result.metrics = compute_metrics(result.trades, risk_pct=risk_pct)
+    if account:
+        result.metrics["account"] = account_metrics(result.trades, account, ruined_at)
     return result
+
+
+def account_metrics(trades: List[Trade], account: AccountModel, ruined_at: Optional[str]) -> Dict[str, Any]:
+    """Money results of the simulated account (closed-trade balance)."""
+    balance = peak = low = account.initial_balance
+    max_dd = 0.0
+    by_year: Dict[str, float] = {}
+    for t in trades:
+        balance = t.balance_after
+        peak = max(peak, balance)
+        low = min(low, balance)
+        max_dd = max(max_dd, (peak - balance) / peak if peak > 0 else 0.0)
+        by_year[t.entry_time[:4]] = round(by_year.get(t.entry_time[:4], 0.0) + t.pnl, 2)
+    risks = sorted(t.risk_pct_of_balance for t in trades)
+    return {
+        "model": asdict(account),
+        "initial_balance": account.initial_balance,
+        "final_balance": round(balance, 2),
+        "return_pct": round((balance / account.initial_balance - 1.0) * 100.0, 1),
+        "lowest_balance": round(low, 2),
+        "max_drawdown_pct": round(max_dd * 100.0, 1),
+        "ruined": ruined_at is not None,
+        "ruined_at": ruined_at,
+        "trades": len(trades),
+        "median_risk_pct_per_trade": risks[len(risks) // 2] if risks else None,
+        "max_risk_pct_per_trade": risks[-1] if risks else None,
+        "pnl_by_year": by_year,
+        "note": "Closed-trade balance; margin, swaps and broker stop-out are not modelled.",
+    }
 
 
 def compute_metrics(trades: List[Trade], *, risk_pct: float = 0.5) -> Dict[str, Any]:

@@ -51,11 +51,17 @@ class Strategy:
     timeframe: str = "M15"
     default_params: Dict[str, Any] = {}
 
-    def __init__(self, strategy_id: Optional[str] = None, **params: Any):
+    def __init__(self, strategy_id: Optional[str] = None, timeframe: Optional[str] = None, **params: Any):
         unknown = set(params) - set(self.default_params)
         if unknown:
             raise ValueError(f"{type(self).__name__}: unknown parameters {sorted(unknown)}")
         self.params = {**self.default_params, **params}
+        if timeframe and timeframe != self.timeframe:
+            if timeframe not in PERIOD_SECONDS:
+                raise ValueError(f"unsupported timeframe {timeframe!r}")
+            # Another timeframe is another strategy: its own id, magic and limits.
+            self.strategy_id = f"{self.strategy_id}_{timeframe.lower()}"
+            self.timeframe = timeframe
         if strategy_id:
             self.strategy_id = strategy_id
 

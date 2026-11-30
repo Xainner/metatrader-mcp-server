@@ -22,6 +22,9 @@ class RunnerRisk:
     daily_loss_stop_pct: float = 2.0     # equity below the day's starting balance by this much halts new entries
     max_trades_per_day: int = 2          # per strategy, UTC day
     max_chase_ratio: float = 1.5         # skip if the stop is now this many times farther than at the signal
+    # Small accounts: when risk_pct_per_trade cannot buy the minimum lot, trade the minimum lot
+    # if its loss at the stop is at most this % of balance (None: skip such signals).
+    min_lot_max_risk_pct: Optional[float] = None
     core: Dict[str, Any] = field(default_factory=dict)  # passed to metatrader_client's RiskGuard
 
 
@@ -58,10 +61,12 @@ class RunnerConfig:
     def validate(self) -> None:
         if self.mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
-        if not 0 < self.risk.risk_pct_per_trade <= 2.0:
-            raise ValueError("risk_pct_per_trade must be in (0, 2]")
-        if not 0 < self.risk.daily_loss_stop_pct <= 10.0:
-            raise ValueError("daily_loss_stop_pct must be in (0, 10]")
+        if not 0 < self.risk.risk_pct_per_trade <= 5.0:
+            raise ValueError("risk_pct_per_trade must be in (0, 5]")
+        if self.risk.min_lot_max_risk_pct is not None and not 0 < self.risk.min_lot_max_risk_pct <= 10.0:
+            raise ValueError("min_lot_max_risk_pct must be in (0, 10]")
+        if not 0 < self.risk.daily_loss_stop_pct <= 30.0:
+            raise ValueError("daily_loss_stop_pct must be in (0, 30]")
         if self.risk.core.get("allow_live_trading"):
             raise ValueError("the runner never enables live trading; remove risk.core.allow_live_trading")
         ids = [s.strategy_id for s in self.build_strategies()]

@@ -165,6 +165,10 @@ class Runner:
         preview = self.broker.preview(symbol=symbol, type=c.direction, risk_amount=risk_amount,
                                       stop_loss=c.stop_loss, take_profit=c.take_profit, strategy_id=c.strategy_id)
         data = preview.get("data") or {}
+        if not data and "minimum volume" in (preview.get("message") or "") and risk.min_lot_max_risk_pct:
+            preview, data, reason = self._min_lot_preview(c, account)
+            if reason:
+                return self._record(c, J.SKIPPED, reason, result=_summary(preview) if preview else None)
         if preview.get("error") or not data.get("ready") or not data.get("send_with"):
             return self._record(c, J.REJECTED, f"preview: {preview.get('message')}", result=_summary(preview))
 
@@ -179,6 +183,21 @@ class Runner:
         status = result.get("status")
         action = J.REJECTED if status == "rejected" or (result.get("error") and status not in ("done", "partial", "no_response")) else J.SENT
         return self._record(c, action, result.get("message"), request_id=request_id, result=_summary(result))
+
+    def _min_lot_preview(self, c: Candidate, account: Dict[str, Any]):
+        """Preview the minimum lot; accept it only if its loss at the stop fits the small-account cap."""
+        symbol, cap = self.cfg.symbol, self.cfg.risk.min_lot_max_risk_pct
+        volume = self.broker.min_volume(symbol)
+        preview = self.broker.preview(symbol=symbol, type=c.direction, volume=volume,
+                                      stop_loss=c.stop_loss, take_profit=c.take_profit, strategy_id=c.strategy_id)
+        data = preview.get("data") or {}
+        loss = data.get("loss_at_stop")
+        if loss is None:
+            return preview, data, f"minimum lot preview without loss estimate: {preview.get('message')}"
+        limit = account["balance"] * cap / 100.0
+        if abs(loss) > limit:
+            return preview, data, f"minimum lot {volume} would lose {abs(loss):.2f} at the stop > cap {cap}% ({limit:.2f})"
+        return preview, data, None
 
     # ------------------------------------------------------------------
     def loop(self, *, iterations: Optional[int] = None) -> None:

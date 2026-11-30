@@ -34,7 +34,7 @@ class AsianBreakout(Strategy):
 
     @property
     def warmup(self) -> int:
-        return int(self.params["atr_period"]) * 3 + 4 * 24 * 1
+        return int(self.params["atr_period"]) * 3 + 86400 // self.period_seconds
 
     def prepare(self, bars: pd.DataFrame) -> pd.DataFrame:
         p = self.params

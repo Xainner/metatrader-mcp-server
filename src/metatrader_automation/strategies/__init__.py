@@ -15,11 +15,11 @@ REGISTRY = {
 
 
 def build_strategy(spec: Dict[str, Any]) -> Strategy:
-    """Build a strategy from ``{"type": ..., "id": optional, "params": {...}}``."""
+    """Build a strategy from ``{"type": ..., "id": optional, "timeframe": optional, "params": {...}}``."""
     kind = spec.get("type")
     if kind not in REGISTRY:
         raise ValueError(f"Unknown strategy type {kind!r}; available: {sorted(REGISTRY)}")
-    return REGISTRY[kind](spec.get("id"), **spec.get("params", {}))
+    return REGISTRY[kind](spec.get("id"), spec.get("timeframe"), **spec.get("params", {}))
 
 
 __all__ = ["Candidate", "Strategy", "REGISTRY", "build_strategy", "AsianBreakout", "DonchianTrend", "EmaPullback"]

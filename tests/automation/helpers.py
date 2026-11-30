@@ -38,6 +38,10 @@ class FakeBroker(Broker):
         self.previews: List[Dict[str, Any]] = []
         self.orders: List[Dict[str, Any]] = []
         self.preview_ready = True
+        self.min_lot_loss = None   # set: risk_amount previews fail like a too-small account
+
+    def min_volume(self, symbol):
+        return 0.01
 
     def account(self):
         return dict(self.acct)
@@ -56,12 +60,20 @@ class FakeBroker(Broker):
 
     def preview(self, **kwargs):
         self.previews.append(kwargs)
+        if self.min_lot_loss is not None and kwargs.get("risk_amount") is not None:
+            return {"error": True, "data": None,
+                    "message": f"risk_amount {kwargs['risk_amount']} is too small for the minimum volume of XAUUSDm "
+                               f"(the minimum volume 0.01 would lose {self.min_lot_loss:.2f})"}
         if not self.preview_ready:
             return {"error": True, "message": "Preview found problems: daily loss limit", "data": {"ready": False}}
         args = {"symbol": kwargs["symbol"], "volume": 0.05, "type": kwargs["type"], "stop_loss": kwargs["stop_loss"],
                 "take_profit": kwargs["take_profit"], "strategy_id": kwargs["strategy_id"], "preview_id": "pv-1"}
+        volume = kwargs.get("volume") or 0.05
+        args["volume"] = volume
+        loss = -(self.min_lot_loss if self.min_lot_loss is not None else 50.0)
         return {"error": False, "message": "Preview ready",
-                "data": {"ready": True, "volume": 0.05, "send_with": {"tool": "place_market_order", "arguments": args}}}
+                "data": {"ready": True, "volume": volume, "loss_at_stop": loss,
+                         "send_with": {"tool": "place_market_order", "arguments": args}}}
 
     def place_market_order(self, **kwargs):
         self.orders.append(kwargs)

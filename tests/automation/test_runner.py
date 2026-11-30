@@ -161,3 +161,30 @@ def test_netting_without_positions_sends(journal):
     broker = FakeBroker(bars, margin_mode="netting")
     out = _runner(journal, broker, mode="demo").run_once(_now(bars))
     assert out[0]["action"] == "sent"
+
+
+def test_small_account_trades_min_lot_within_cap(journal):
+    bars = _bars()
+    broker = FakeBroker(bars, balance=100.0)
+    broker.min_lot_loss = 5.0          # 5% of 100
+    out = _runner(journal, broker, mode="demo", min_lot_max_risk_pct=6.0).run_once(_now(bars))
+    assert out[0]["action"] == "sent"
+    assert broker.orders[0]["volume"] == 0.01
+    assert broker.previews[-1]["volume"] == 0.01 and "risk_amount" not in broker.previews[-1]
+
+
+def test_small_account_skips_min_lot_above_cap(journal):
+    bars = _bars()
+    broker = FakeBroker(bars, balance=100.0)
+    broker.min_lot_loss = 15.0         # 15% of 100
+    out = _runner(journal, broker, mode="demo", min_lot_max_risk_pct=6.0).run_once(_now(bars))
+    assert out[0]["action"] == "skipped" and "minimum lot 0.01 would lose 15.00" in out[0]["reason"]
+    assert broker.orders == []
+
+
+def test_small_account_without_cap_rejects(journal):
+    bars = _bars()
+    broker = FakeBroker(bars, balance=100.0)
+    broker.min_lot_loss = 5.0
+    out = _runner(journal, broker, mode="demo").run_once(_now(bars))
+    assert out[0]["action"] == "rejected" and "minimum volume" in out[0]["reason"]

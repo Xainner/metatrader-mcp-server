@@ -44,6 +44,9 @@ class Broker:
         """Every open position of the symbol (any magic), or None if they cannot be read."""
         raise NotImplementedError
 
+    def min_volume(self, symbol: str) -> float:
+        raise NotImplementedError
+
     def preview(self, **kwargs) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -103,6 +106,10 @@ class MT5Broker(Broker):
             logger.warning("positions of %s could not be read: %s", symbol, mt5.last_error())
             return None
         return [p._asdict() for p in positions]
+
+    def min_volume(self, symbol: str) -> float:
+        info = self.client.market.get_symbol_info(symbol)
+        return float(info.get("volume_min") or 0.01)
 
     def deals(self, since: datetime, until: Optional[datetime] = None) -> Optional[List[Dict[str, Any]]]:
         """Deals in the account history (all magics), or None if they cannot be read."""

@@ -105,3 +105,29 @@ def test_real_strategy_runs_with_walk_forward_and_baseline():
     assert len(folds) == 3
     base = random_baseline(s, bars, seeds=3, **kwargs)
     assert base["seeds"] == 3
+
+
+def test_account_model_sizing():
+    from metatrader_automation.backtest import AccountModel
+
+    acct = AccountModel(initial_balance=100, risk_pct=2.0, min_lot_max_risk_pct=6.0)
+    assert acct.size(10_000, 1500.0) == (0.13, None)          # 200 / 1500 per lot
+    assert acct.size(100, 500.0) == (0.01, None)              # min lot loses 5 <= 6
+    vol, reason = acct.size(100, 1500.0)                       # min lot loses 15 > 6
+    assert vol == 0 and reason == "minimum lot too risky"
+
+
+def test_money_run_tracks_balance_and_skips_unaffordable():
+    from metatrader_automation.backtest import AccountModel
+
+    rows = [(100, 100.5, 99.5, 100), (100, 100.5, 99.5, 100), (100, 101, 99.8, 100.8), (101, 103.5, 100.9, 103)]
+    bars = bars_from_ohlc(rows, spread=0)
+    acct = AccountModel(initial_balance=100, risk_pct=2.0, min_lot_max_risk_pct=5.0)
+    res = run_backtest(OneShot(), bars, costs=CostModel(point=0.01, default_spread_points=0), filters=NO_FILTERS, account=acct)
+    t = res.trades[0]
+    assert t.volume == 0.02                       # 2 USD at risk / (1.0 * 100 per lot)
+    assert t.pnl == pytest.approx(6.0)            # +3.0 price * 100 * 0.02
+    assert res.metrics["account"]["final_balance"] == pytest.approx(106.0)
+    tiny = AccountModel(initial_balance=10, risk_pct=1.0, min_lot_max_risk_pct=5.0)  # min lot loses 1.0 = 10%
+    res = run_backtest(OneShot(), bars, costs=CostModel(point=0.01, default_spread_points=0), filters=NO_FILTERS, account=tiny)
+    assert res.trades == [] and res.skipped == {"minimum lot too risky": 1}

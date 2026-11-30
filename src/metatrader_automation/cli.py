@@ -16,7 +16,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .backtest import CostModel, random_baseline, run_backtest, walk_forward
+from .backtest import AccountModel, CostModel, random_baseline, run_backtest, walk_forward
 from .config import RunnerConfig
 from .filters import EntryFilters
 from .strategies import REGISTRY, build_strategy
@@ -76,12 +76,16 @@ def cmd_backtest(args) -> int:
     from .data import load_csv
 
     bars = load_csv(args.data)
-    spec = {"type": args.strategy, "params": json.loads(args.params) if args.params else {}}
+    spec = {"type": args.strategy, "timeframe": args.timeframe, "params": json.loads(args.params) if args.params else {}}
     strategy = build_strategy(spec)
     filters = RunnerConfig.load(args.config).filters if args.config else EntryFilters(max_spread_points=args.max_spread)
     costs = CostModel(point=args.point, commission_per_lot=args.commission, extra_slippage_points=args.slippage)
     kwargs = dict(costs=costs, filters=filters, max_trades_per_day=args.max_trades_per_day, risk_pct=args.risk_pct)
-    result = run_backtest(strategy, bars, **kwargs)
+    account = None
+    if args.balance:
+        account = AccountModel(initial_balance=args.balance, risk_pct=args.risk_pct,
+                               min_lot_max_risk_pct=args.min_lot_max_risk, ruin_balance_pct=args.ruin_pct)
+    result = run_backtest(strategy, bars, account=account, **kwargs)
     out = result.as_dict(include_trades=args.trades)
     if args.folds:
         out["walk_forward"] = walk_forward(strategy, bars, folds=args.folds, **kwargs)
@@ -188,6 +192,11 @@ def main(argv=None) -> int:
     p.add_argument("--data", required=True)
     p.add_argument("--strategy", required=True, choices=sorted(REGISTRY))
     p.add_argument("--params", default=None, help='JSON, e.g. {"reward_risk": 1.5}')
+    p.add_argument("--timeframe", default=None, help="run the strategy on another timeframe (the CSV must match)")
+    p.add_argument("--balance", type=float, default=None, help="simulate an account in money with this starting balance")
+    p.add_argument("--min-lot-max-risk", type=float, default=None,
+                   help="with --balance: trade the minimum lot when its loss at the stop is at most this %% of balance")
+    p.add_argument("--ruin-pct", type=float, default=20.0, help="with --balance: stop below this %% of the start")
     p.add_argument("--config", default=None, help="take entry filters from a runner config")
     p.add_argument("--max-spread", type=float, default=None)
     p.add_argument("--point", type=float, default=0.001)
