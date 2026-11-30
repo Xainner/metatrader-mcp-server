@@ -22,8 +22,9 @@ class DemoAdapterTests(unittest.TestCase):
     def test_native_schemas_are_preserved_and_context_is_hidden(self):
         async def check():
             tools = {t.name: t for t in await self.module.mcp.list_tools()}
-            self.assertEqual(len(tools), 51)
+            self.assertEqual(len(tools), 52)
             self.assertIn('account_status', tools)
+            self.assertTrue(tools['get_strategy_runner_report'].annotations.readOnlyHint)
             self.assertIn('type', tools['preview_order'].inputSchema['required'])
             self.assertNotIn('direction', tools['preview_order'].inputSchema['properties'])
             self.assertIn('symbol', tools['get_trading_snapshot'].inputSchema['required'])

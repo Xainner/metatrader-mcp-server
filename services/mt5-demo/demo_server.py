@@ -257,6 +257,31 @@ async def get_gold_research(ctx: Context, count: int = 160) -> dict:
     return await asyncio.to_thread(research.analyze_market_context, context)
 
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_strategy_runner_report(ctx: Context, days: float = 7.0) -> dict:
+    """Strategy runner review: signals, skips with reasons, shadow/sent orders and rejections per strategy,
+    plus the account's deals by strategy magic (net profit, closed trades, win rate). Read-only."""
+    from datetime import datetime, timedelta, timezone
+    from metatrader_automation.report import journal_report
+
+    if not 0 < days <= 365:
+        return {'error': True, 'message': 'days must be in (0, 365]', 'data': None}
+    config = SESSION_CONFIG if SESSION_CONFIG is not None else configuration()
+    path = Path(config.get('runner_journal_db') or ROOT/'data'/'runner-journal.sqlite3')
+    if not path.exists():
+        return {'error': False, 'message': 'The strategy runner has not written a journal yet', 'data': {'journal': str(path)}}
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    app = ctx.request_context.lifespan_context
+
+    def read():
+        ensure_demo()
+        deals = mt5.history_deals_get(since, datetime.now(timezone.utc) + timedelta(days=1))
+        return None if deals is None else [d._asdict() for d in deals]
+
+    deals = await app.bridge.run('get_strategy_runner_report', 'read', read)
+    return await asyncio.to_thread(journal_report, str(path), deals, since)
+
+
 def main():
     global CONFIG_PATH, LAUNCH_OPTIONS, CHECK_ONLY
     parser = argparse.ArgumentParser()

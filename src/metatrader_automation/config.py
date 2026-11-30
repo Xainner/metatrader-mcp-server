@@ -1,0 +1,78 @@
+"""
+Runner configuration (JSON file).
+
+Example: ``services/strategy-runner/runner-config.example.json``. The values
+in that example are starting points for a demo account, not recommendations
+for real money.
+"""
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+from .filters import EntryFilters
+from .strategies import Strategy, build_strategy
+
+MODES = ("shadow", "demo")
+
+
+@dataclass
+class RunnerRisk:
+    risk_pct_per_trade: float = 0.5      # of balance, sized at the stop loss by preview_order
+    daily_loss_stop_pct: float = 2.0     # equity below the day's starting balance by this much halts new entries
+    max_trades_per_day: int = 2          # per strategy, UTC day
+    max_chase_ratio: float = 1.5         # skip if the stop is now this many times farther than at the signal
+    core: Dict[str, Any] = field(default_factory=dict)  # passed to metatrader_client's RiskGuard
+
+
+@dataclass
+class RunnerConfig:
+    symbol: str = "XAUUSDm"
+    mode: str = "shadow"
+    terminal_path: Optional[str] = None
+    state_db: Optional[str] = None
+    journal_db: str = "data/runner-journal.sqlite3"
+    server_utc_offset_seconds: int = 0
+    poll_seconds: float = 10.0
+    stale_grace_seconds: float = 180.0
+    risk: RunnerRisk = field(default_factory=RunnerRisk)
+    filters: EntryFilters = field(default_factory=EntryFilters)
+    strategies: List[Dict[str, Any]] = field(default_factory=lambda: [
+        {"type": "asian_breakout"}, {"type": "donchian_trend"}, {"type": "ema_pullback"}])
+
+    @classmethod
+    def load(cls, path: str) -> "RunnerConfig":
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return cls.from_dict(raw)
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "RunnerConfig":
+        raw = {k: v for k, v in raw.items() if not k.startswith("_")}
+        risk = RunnerRisk(**raw.pop("risk", {}))
+        filters = EntryFilters.from_dict(raw.pop("filters", None))
+        cfg = cls(risk=risk, filters=filters, **raw)
+        cfg.validate()
+        return cfg
+
+    def validate(self) -> None:
+        if self.mode not in MODES:
+            raise ValueError(f"mode must be one of {MODES}")
+        if not 0 < self.risk.risk_pct_per_trade <= 2.0:
+            raise ValueError("risk_pct_per_trade must be in (0, 2]")
+        if not 0 < self.risk.daily_loss_stop_pct <= 10.0:
+            raise ValueError("daily_loss_stop_pct must be in (0, 10]")
+        if self.risk.core.get("allow_live_trading"):
+            raise ValueError("the runner never enables live trading; remove risk.core.allow_live_trading")
+        ids = [s.strategy_id for s in self.build_strategies()]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"strategy ids must be unique: {ids}")
+
+    def build_strategies(self) -> List[Strategy]:
+        return [build_strategy(spec) for spec in self.strategies]
+
+    def core_risk(self) -> Dict[str, Any]:
+        """Risk settings for the metatrader_client guard; live trading always off."""
+        core = {"require_stop_loss": True, **self.risk.core}
+        core["allow_live_trading"] = False
+        return core

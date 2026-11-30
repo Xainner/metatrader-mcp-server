@@ -1,0 +1,147 @@
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+import pandas as pd
+import pytest
+
+from metatrader_automation.config import RunnerConfig
+from metatrader_automation.filters import EntryFilters
+from metatrader_automation.journal import Journal
+from metatrader_automation.runner import Runner
+from metatrader_automation.strategies.base import Candidate, Strategy
+
+from .helpers import FakeBroker, bars_from_ohlc
+
+NO_FILTERS = EntryFilters(blocked_hours=[], friday_cutoff_hour=None, monday_start_hour=None)
+
+
+class AlwaysBuy(Strategy):
+    strategy_id = "always_buy"
+    timeframe = "M15"
+    default_params = {}
+
+    @property
+    def warmup(self) -> int:
+        return 2
+
+    def prepare(self, bars):
+        return bars
+
+    def evaluate_at(self, prepared, i) -> Optional[Candidate]:
+        close = prepared["close"].iloc[i]
+        return self._candidate(prepared, i, "BUY", close - 5, close + 10, "test signal")
+
+
+def _bars(n=5):
+    return bars_from_ohlc([(2000, 2001, 1999, 2000)] * n, start="2026-01-06 08:00")
+
+
+def _now(bars):
+    return (bars.index[-1].to_pydatetime() + timedelta(minutes=15, seconds=5))
+
+
+@pytest.fixture
+def journal(tmp_path):
+    j = Journal(str(tmp_path / "journal.sqlite3"))
+    yield j
+    j.close()
+
+
+def _runner(journal, broker, mode="shadow", **risk):
+    cfg = RunnerConfig.from_dict({"mode": mode, "strategies": [], "risk": risk})
+    cfg.filters = NO_FILTERS
+    return Runner(cfg, broker, journal, strategies=[AlwaysBuy()])
+
+
+def test_shadow_previews_but_never_sends(journal):
+    bars = _bars()
+    broker = FakeBroker(bars)
+    out = _runner(journal, broker).run_once(_now(bars))
+    assert out[0]["action"] == "shadow"
+    assert broker.previews and broker.previews[0]["risk_amount"] == 50.0   # 0.5% of 10k
+    assert broker.orders == []
+
+
+def test_demo_sends_with_stable_request_id(journal):
+    bars = _bars()
+    broker = FakeBroker(bars)
+    out = _runner(journal, broker, mode="demo").run_once(_now(bars))
+    assert out[0]["action"] == "sent"
+    order = broker.orders[0]
+    assert order["request_id"] == "always_buy:XAUUSDm:20260106T0900:BUY"
+    assert order["preview_id"] == "pv-1" and order["strategy_id"] == "always_buy"
+
+
+def test_same_bar_is_evaluated_once(journal):
+    bars = _bars()
+    broker = FakeBroker(bars)
+    runner = _runner(journal, broker, mode="demo")
+    runner.run_once(_now(bars))
+    assert runner.run_once(_now(bars)) == []
+    assert len(broker.orders) == 1
+
+
+def test_demo_refuses_real_account(journal):
+    bars = _bars()
+    broker = FakeBroker(bars, mode="real")
+    with pytest.raises(RuntimeError, match="only sends orders on demo"):
+        _runner(journal, broker, mode="demo").run_once(_now(bars))
+    assert broker.orders == []
+
+
+def test_existing_position_skips(journal):
+    bars = _bars()
+    broker = FakeBroker(bars)
+    broker.positions["always_buy"] = [{"ticket": 1}]
+    out = _runner(journal, broker, mode="demo").run_once(_now(bars))
+    assert out[0]["action"] == "skipped" and "open position" in out[0]["reason"]
+    assert broker.orders == []
+
+
+def test_stale_signal_skipped(journal):
+    bars = _bars()
+    broker = FakeBroker(bars)
+    late = (bars.index[-1].to_pydatetime() + timedelta(hours=1))
+    out = _runner(journal, broker, mode="demo").run_once(late)
+    assert out[0]["action"] == "skipped" and "stale" in out[0]["reason"]
+
+
+def test_daily_loss_stop_halts_entries(journal):
+    bars = _bars()
+    broker = FakeBroker(bars, balance=10_000, equity=10_000)
+    runner = _runner(journal, broker, mode="demo", daily_loss_stop_pct=2.0)
+    now = _now(bars)
+    journal.start_day(now.date().isoformat(), 10_000)
+    broker.acct["equity"] = 9_750   # -2.5%
+    out = runner.run_once(now)
+    assert out[0]["action"] == "skipped" and "day halted" in out[0]["reason"]
+    assert broker.orders == []
+
+
+def test_max_trades_per_day(journal):
+    bars = _bars(6)
+    broker = FakeBroker(bars.iloc[:-1])
+    runner = _runner(journal, broker, mode="demo", max_trades_per_day=1)
+    runner.run_once(_now(bars.iloc[:-1]))  # previous bar
+    broker.bars = bars
+    out = runner.run_once(_now(bars))
+    assert out[0]["action"] == "skipped" and "max trades" in out[0]["reason"]
+    assert len(broker.orders) == 1
+
+
+def test_price_ran_away_skipped(journal):
+    bars = _bars()
+    broker = FakeBroker(bars, bid=2004.0, ask=2004.2)  # stop at 1995: distance 9.2 > 1.5 x 5
+    out = _runner(journal, broker, mode="demo").run_once(_now(bars))
+    assert out[0]["action"] == "skipped" and "price moved" in out[0]["reason"]
+
+
+def test_preview_rejection_is_journaled(journal):
+    bars = _bars()
+    broker = FakeBroker(bars)
+    broker.preview_ready = False
+    out = _runner(journal, broker, mode="demo").run_once(_now(bars))
+    assert out[0]["action"] == "rejected"
+    assert broker.orders == []
+    actions = [d["action"] for d in journal.decisions()]
+    assert actions == ["rejected", "signal"]

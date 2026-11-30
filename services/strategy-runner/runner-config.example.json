@@ -1,0 +1,36 @@
+{
+  "_comment": "Copy to the private MCP folder as runner-config.json and run from there. Starting values for a demo account, not recommendations for real money.",
+  "symbol": "XAUUSDm",
+  "mode": "shadow",
+  "terminal_path": "C:\\Program Files\\MetaTrader 5\\terminal64.exe",
+  "state_db": "data/state.sqlite3",
+  "journal_db": "data/runner-journal.sqlite3",
+  "server_utc_offset_seconds": 0,
+  "poll_seconds": 10,
+  "stale_grace_seconds": 180,
+  "risk": {
+    "risk_pct_per_trade": 0.5,
+    "daily_loss_stop_pct": 2.0,
+    "max_trades_per_day": 2,
+    "max_chase_ratio": 1.5,
+    "core": {
+      "require_stop_loss": true,
+      "max_open_positions": 3,
+      "max_risk_per_trade_pct": 1.0,
+      "max_aggregate_risk_pct": 2.0,
+      "max_entries_per_day": 8,
+      "missing_protection_policy": "retry_sltp"
+    }
+  },
+  "filters": {
+    "max_spread_points": 400,
+    "blocked_hours": [[20, 23]],
+    "friday_cutoff_hour": 19,
+    "monday_start_hour": 1
+  },
+  "strategies": [
+    {"type": "asian_breakout"},
+    {"type": "donchian_trend"},
+    {"type": "ema_pullback"}
+  ]
+}

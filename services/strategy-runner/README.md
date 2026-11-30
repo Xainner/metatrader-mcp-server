@@ -1,0 +1,53 @@
+# Strategy Runner — estrategias propias, backtest y operación demo
+
+Paquete `metatrader_automation` (en `src/`). Evalúa estrategias deterministas sobre velas cerradas de XAUUSDm, las prueba con datos históricos y, en la cuenta demo, abre las órdenes por el mismo cliente del MCP (`preview_order` → `place_market_order` con `request_id`, risk guard y estado compartido). Ninguna cifra de backtest o de modo sombra es una probabilidad de ganancia.
+
+## Piezas
+
+| Pieza | Qué hace |
+|---|---|
+| `strategies/` | `asian_breakout` (M15), `donchian_trend` (H1) y `ema_pullback` (M15). Cada una calcula columnas causales en `prepare` y lee una fila en `evaluate_at`. El backtest y el runner llaman exactamente a esos dos métodos. |
+| `filters.py` | Horas bloqueadas (rollover 20–23 UTC, viernes desde las 19, lunes antes de la 01) y spread máximo. No hay filtro de noticias: se informa como `not_configured`. |
+| `backtest.py` | Simulación barra a barra: entrada en la apertura siguiente, BUY al ask (apertura + spread de la barra), SL antes que TP si los dos caen en la misma barra, gaps al precio de apertura. Métricas en R, walk-forward por tramos y una línea base que invierte la dirección al azar. |
+| `runner.py` | Un pase por estrategia y por vela cerrada (cursor persistente). Modos `shadow` (calcula, hace preview y registra; no envía) y `demo` (envía). |
+| `journal.py` | SQLite con cada señal y la razón de cada decisión. Es aparte del `state.sqlite3` del MCP. |
+| `report.py` | Decisiones del diario y deals reales del bróker agrupados por el magic de cada estrategia. |
+
+El MCP demo expone `get_strategy_runner_report(days)` (solo lectura), para que Rinari revise señales, descartes, rechazos y resultados.
+
+## Seguridad
+
+- El runner **solo envía en cuentas demo**: comprueba el modo de la cuenta en cada pase y se detiene si no es demo. La configuración no puede activar `allow_live_trading`: se fuerza a `false` en el risk guard del núcleo.
+- `request_id` estable por estrategia, símbolo, vela y dirección. Si el proceso se reinicia y vuelve a evaluar la misma vela, recibe el resultado guardado en lugar de enviar otra orden.
+- Si no se pueden leer las posiciones abiertas, no hay entrada. Tampoco la hay con una posición abierta de la misma estrategia, una señal vieja (más de `stale_grace_seconds` desde el cierre), un precio que se alejó (`max_chase_ratio`), el límite diario de operaciones o la parada por pérdida diaria (`daily_loss_stop_pct` sobre el balance de inicio del día UTC).
+- SL y TP quedan en el bróker. El runner no hace trailing ni cierres parciales, igual que el backtest.
+
+## Uso, en este orden
+
+Desde la carpeta privada del MCP (`Documents\Trading\MCP`), con MT5 abierto **en la cuenta demo**, Algo Trading habilitado y el paquete de esta rama instalado en `.venv-0.7`:
+
+```powershell
+# 1. Historial real del bróker (solo lectura)
+.venv-0.7\Scripts\python.exe -m metatrader_automation export-data --timeframe M15 --start 2024-01-01 --out data\xauusdm-m15.csv
+.venv-0.7\Scripts\python.exe -m metatrader_automation export-data --timeframe H1 --start 2022-01-01 --out data\xauusdm-h1.csv
+
+# 2. Backtest de cada estrategia (walk-forward en 4 tramos y 20 semillas de línea base)
+.venv-0.7\Scripts\python.exe -m metatrader_automation backtest --data data\xauusdm-m15.csv --strategy asian_breakout --config runner-config.json --out reports\asian.json
+
+# 3. Comprobación sin órdenes
+.venv-0.7\Scripts\python.exe -m metatrader_automation check --config runner-config.json
+
+# 4. Modo sombra ("mode": "shadow"), unos días
+.venv-0.7\Scripts\python.exe -m metatrader_automation --log-file logs\runner.log run --config runner-config.json
+
+# 5. Revisión
+.venv-0.7\Scripts\python.exe -m metatrader_automation report --config runner-config.json --days 7
+```
+
+Solo cuando el backtest y la sombra tengan sentido, cambiar a `"mode": "demo"` y quitar de `strategies` las que no pasaron. `export-data` imprime la mediana del spread: ajustar `filters.max_spread_points` con ese dato.
+
+Cómo leer el backtest: `expectancy_r` y `profit_factor` deben quedar claramente por encima de `random_baseline` y mantenerse positivos en la mayoría de los tramos de `walk_forward`. Un total bueno que sale de un solo tramo es suerte o sobreajuste. Lo que el modelo no incluye: lotes redondeados, swaps y deslizamiento más allá del spread de la barra (se puede simular con `--slippage`).
+
+## Configuración
+
+`runner-config.example.json` documenta cada campo. `risk.core` se pasa tal cual al `RiskGuard` del núcleo (ver `src/metatrader_client/risk.py`). `state_db` debe ser el mismo archivo que usa el MCP, para que las reservas y los `request_id` se coordinen entre Rinari y el runner.

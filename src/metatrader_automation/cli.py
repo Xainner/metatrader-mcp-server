@@ -1,0 +1,217 @@
+"""
+Command line: ``python -m metatrader_automation <command>``.
+
+    export-data  bars from the terminal to CSV (read-only)
+    backtest     strategy on a CSV: metrics, walk-forward, random baseline
+    check        connect and show what the runner would use (no orders)
+    run          the runner loop (shadow or demo, per configuration)
+    report       journal + broker deals per strategy
+"""
+
+import argparse
+import json
+import logging
+import logging.handlers
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from .backtest import CostModel, random_baseline, run_backtest, walk_forward
+from .config import RunnerConfig
+from .filters import EntryFilters
+from .strategies import REGISTRY, build_strategy
+
+logger = logging.getLogger("metatrader_automation")
+
+
+def _setup_logging(log_file: str = None, verbose: bool = False) -> None:
+    handlers = [logging.StreamHandler(sys.stderr)]
+    if log_file:
+        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.handlers.RotatingFileHandler(log_file, maxBytes=5_000_000, backupCount=5, encoding="utf-8"))
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+
+def _parse_date(text: str) -> datetime:
+    return datetime.fromisoformat(text).replace(tzinfo=timezone.utc) if "T" in text or len(text) > 10 \
+        else datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+
+
+def _client(cfg: RunnerConfig):
+    from metatrader_client import MT5Client
+
+    config = {"risk": cfg.core_risk()}
+    if cfg.terminal_path:
+        config["path"] = cfg.terminal_path
+    if cfg.state_db:
+        config["state_db"] = cfg.state_db
+    client = MT5Client(config=config)
+    client.connect()
+    return client
+
+
+def cmd_export(args) -> int:
+    from .data import export_from_terminal, save_csv
+
+    bars = export_from_terminal(symbol=args.symbol, timeframe=args.timeframe, start=_parse_date(args.start),
+                                end=_parse_date(args.end) if args.end else None, terminal_path=args.terminal_path,
+                                server_utc_offset_seconds=args.offset)
+    save_csv(bars, args.out)
+    first = bars.index[0].isoformat() if len(bars) else None
+    last = bars.index[-1].isoformat() if len(bars) else None
+    print(json.dumps({"bars": len(bars), "first": first, "last": last, "out": args.out,
+                      "median_spread_points": float(bars["spread"].median()) if len(bars) else None}, indent=2))
+    return 0
+
+
+def cmd_backtest(args) -> int:
+    from .data import load_csv
+
+    bars = load_csv(args.data)
+    spec = {"type": args.strategy, "params": json.loads(args.params) if args.params else {}}
+    strategy = build_strategy(spec)
+    filters = RunnerConfig.load(args.config).filters if args.config else EntryFilters(max_spread_points=args.max_spread)
+    costs = CostModel(point=args.point, commission_per_lot=args.commission, extra_slippage_points=args.slippage)
+    kwargs = dict(costs=costs, filters=filters, max_trades_per_day=args.max_trades_per_day, risk_pct=args.risk_pct)
+    result = run_backtest(strategy, bars, **kwargs)
+    out = result.as_dict(include_trades=args.trades)
+    if args.folds:
+        out["walk_forward"] = walk_forward(strategy, bars, folds=args.folds, **kwargs)
+    if args.baseline_seeds:
+        out["random_baseline"] = random_baseline(strategy, bars, seeds=args.baseline_seeds, **kwargs)
+    text = json.dumps(out, indent=2, default=str)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text, encoding="utf-8")
+    print(text)
+    return 0
+
+
+def cmd_check(args) -> int:
+    from .broker import MT5Broker
+
+    cfg = RunnerConfig.load(args.config)
+    client = _client(cfg)
+    try:
+        broker = MT5Broker(client, server_utc_offset_seconds=cfg.server_utc_offset_seconds)
+        account = broker.account()
+        report = {"mode": cfg.mode, "account": {k: account[k] for k in ("mode", "server", "currency", "balance", "equity")},
+                  "would_send": cfg.mode == "demo" and account["mode"] == "demo",
+                  "quote": broker.quote(cfg.symbol), "strategies": []}
+        for s in cfg.build_strategies():
+            bars = broker.closed_bars(cfg.symbol, s.timeframe, s.warmup + 50)
+            report["strategies"].append({**s.describe(), "bars": len(bars),
+                                         "last_closed_bar": bars.index[-1].isoformat() if len(bars) else None,
+                                         "own_positions": broker.own_positions(cfg.symbol, s.strategy_id)})
+        report["core_risk"] = client.order.get_risk_limits()
+        print(json.dumps(report, indent=2, default=str))
+    finally:
+        client.disconnect()
+    return 0
+
+
+def cmd_run(args) -> int:
+    from .broker import MT5Broker
+    from .journal import Journal
+    from .runner import Runner
+
+    cfg = RunnerConfig.load(args.config)
+    logger.info("runner starting: mode=%s symbol=%s strategies=%s", cfg.mode, cfg.symbol,
+                [s.strategy_id for s in cfg.build_strategies()])
+    client = _client(cfg)
+    journal = Journal(cfg.journal_db)
+    try:
+        runner = Runner(cfg, MT5Broker(client, server_utc_offset_seconds=cfg.server_utc_offset_seconds), journal)
+        if args.once:
+            print(json.dumps(runner.run_once(), indent=2, default=str))
+        else:
+            runner.loop()
+    except KeyboardInterrupt:
+        logger.info("runner stopped by user")
+    finally:
+        journal.close()
+        client.disconnect()
+    return 0
+
+
+def cmd_report(args) -> int:
+    from .broker import MT5Broker
+    from .journal import Journal
+    from .report import build_report
+
+    cfg = RunnerConfig.load(args.config)
+    journal = Journal(cfg.journal_db)
+    since = datetime.now(timezone.utc) - timedelta(days=args.days)
+    client = None
+    try:
+        broker = account = None
+        if not args.offline:
+            client = _client(cfg)
+            broker = MT5Broker(client, server_utc_offset_seconds=cfg.server_utc_offset_seconds)
+            account = broker.account()
+        report = build_report(journal=journal, broker=broker, strategy_ids=[s.strategy_id for s in cfg.build_strategies()],
+                              since=since, account=account)
+        print(json.dumps(report, indent=2, default=str))
+    finally:
+        journal.close()
+        if client is not None:
+            client.disconnect()
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="metatrader-strategy-runner", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--log-file", default=None)
+    parser.add_argument("-v", "--verbose", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("export-data", help="export bars from the terminal to CSV (read-only)")
+    p.add_argument("--symbol", default="XAUUSDm")
+    p.add_argument("--timeframe", default="M15")
+    p.add_argument("--start", required=True, help="YYYY-MM-DD (UTC)")
+    p.add_argument("--end", default=None)
+    p.add_argument("--out", required=True)
+    p.add_argument("--terminal-path", default=None)
+    p.add_argument("--offset", type=int, default=0, help="server UTC offset in seconds (Exness: 0)")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("backtest", help="backtest one strategy on a CSV")
+    p.add_argument("--data", required=True)
+    p.add_argument("--strategy", required=True, choices=sorted(REGISTRY))
+    p.add_argument("--params", default=None, help='JSON, e.g. {"reward_risk": 1.5}')
+    p.add_argument("--config", default=None, help="take entry filters from a runner config")
+    p.add_argument("--max-spread", type=float, default=None)
+    p.add_argument("--point", type=float, default=0.001)
+    p.add_argument("--commission", type=float, default=0.0, help="round trip per lot")
+    p.add_argument("--slippage", type=float, default=0.0, help="extra points per fill")
+    p.add_argument("--risk-pct", type=float, default=0.5)
+    p.add_argument("--max-trades-per-day", type=int, default=2)
+    p.add_argument("--folds", type=int, default=4)
+    p.add_argument("--baseline-seeds", type=int, default=20)
+    p.add_argument("--trades", action="store_true", help="include every trade in the output")
+    p.add_argument("--out", default=None)
+    p.set_defaults(func=cmd_backtest)
+
+    for name, func, text in (("check", cmd_check, "connect and show runner inputs; no orders"),
+                             ("run", cmd_run, "run the strategy loop")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("--config", required=True)
+        if name == "run":
+            p.add_argument("--once", action="store_true", help="one pass, then exit")
+        p.set_defaults(func=func)
+
+    p = sub.add_parser("report", help="journal and broker results per strategy")
+    p.add_argument("--config", required=True)
+    p.add_argument("--days", type=float, default=7)
+    p.add_argument("--offline", action="store_true", help="journal only, no terminal")
+    p.set_defaults(func=cmd_report)
+
+    args = parser.parse_args(argv)
+    _setup_logging(args.log_file, args.verbose)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
