@@ -100,3 +100,9 @@ def test_config_never_enables_live_trading():
     cfg = RunnerConfig.from_dict({"risk": {"core": {"max_open_positions": 3}}})
     assert cfg.core_risk()["allow_live_trading"] is False
     assert cfg.core_risk()["require_stop_loss"] is True
+
+
+def test_min_lot_cap_allows_demo_experiments_up_to_25_pct():
+    RunnerConfig.from_dict({"strategies": [], "risk": {"min_lot_max_risk_pct": 22.0}})
+    with pytest.raises(ValueError):
+        RunnerConfig.from_dict({"strategies": [], "risk": {"min_lot_max_risk_pct": 30.0}})

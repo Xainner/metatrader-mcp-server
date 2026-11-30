@@ -24,6 +24,7 @@ class RunnerRisk:
     max_chase_ratio: float = 1.5         # skip if the stop is now this many times farther than at the signal
     # Small accounts: when risk_pct_per_trade cannot buy the minimum lot, trade the minimum lot
     # if its loss at the stop is at most this % of balance (None: skip such signals).
+    # Up to 25%: values above 10% are for demo experiments only.
     min_lot_max_risk_pct: Optional[float] = None
     core: Dict[str, Any] = field(default_factory=dict)  # passed to metatrader_client's RiskGuard
 
@@ -70,8 +71,10 @@ class RunnerConfig:
             raise ValueError(f"mode must be one of {MODES}")
         if not 0 < self.risk.risk_pct_per_trade <= 5.0:
             raise ValueError("risk_pct_per_trade must be in (0, 5]")
-        if self.risk.min_lot_max_risk_pct is not None and not 0 < self.risk.min_lot_max_risk_pct <= 10.0:
-            raise ValueError("min_lot_max_risk_pct must be in (0, 10]")
+        # Above 10% a few losses ruin the account; allowed up to 25% only because the runner sends
+        # orders on demo accounts alone (profitability experiments with a small balance).
+        if self.risk.min_lot_max_risk_pct is not None and not 0 < self.risk.min_lot_max_risk_pct <= 25.0:
+            raise ValueError("min_lot_max_risk_pct must be in (0, 25]")
         if not 0 < self.risk.daily_loss_stop_pct <= 30.0:
             raise ValueError("daily_loss_stop_pct must be in (0, 30]")
         if self.news is not None:
