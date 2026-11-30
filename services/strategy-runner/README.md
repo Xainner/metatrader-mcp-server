@@ -63,3 +63,22 @@ Requieren el extra `reports` (`pip install ".[reports]"`: matplotlib y openpyxl)
 - `reports.weekly_xlsx`: el primer pase de cada semana ISO envía `semana_<AAAA-Www>.xlsx` (Resumen, Operaciones, Decisiones, Saldo) y el gráfico de saldo de la semana anterior. La primera semana tras activarlo solo fija el cursor.
 
 `llm` (opcional) añade un análisis en texto al resumen diario y al semanal. El runner calcula todas las cifras; el modelo solo las redacta. Si el texto contiene un número que no está en los datos, se descarta. El LLM nunca participa en señales, tamaños, órdenes ni límites. Endpoint compatible con OpenAI (OpenCode Go por defecto); el archivo de secretos lleva `api_key` y `base_url`, y cada informe envía una cabecera `x-opencode-session` estable.
+
+## Lab de estrategias
+
+Ninguna estrategia entra al runner sin pasar el lab. Cada candidata de `lab-plan.json` (parámetros fijos, sin ajustarlos a los datos) pasa por:
+
+- backtest completo en R con el spread de cada barra y los filtros de entrada del runner;
+- estadístico t, compras y ventas por separado, y cortes walk-forward;
+- base aleatoria: mismas horas y distancias con dirección al azar; la estrategia debe superar a la mejor semilla;
+- los últimos 12 meses por separado;
+- la simulación en dinero de la cuenta real (lote mínimo, paso, tope del lote mínimo, ruina) y el saldo que necesitaría para que su operación típica quepa en el riesgo configurado.
+
+Los criterios están en `metatrader_automation.lab.Criteria` y se fijan antes de correr; no se cambian para rescatar una candidata. Veredictos: `aprobada`, `edge sin cuenta` (tiene ventaja pero la cuenta es chica: ver saldo necesario) y `rechazada`.
+
+```powershell
+metatrader-strategy-runner export-data --timeframe H4 --start 2015-01-01 --out data/xauusdm-h4-long.csv
+metatrader-strategy-runner lab --plan lab-plan.json --config runner-config.json --balance 100 --out reports/lab
+```
+
+Escribe `reports/lab/LAB.md`, `lab-ranking.csv` y `lab-results.json`. Conviene repetirlo con datos frescos cada mes y antes de cambiar la lista de estrategias del runner.

@@ -6,11 +6,17 @@ from .asian_breakout import AsianBreakout
 from .base import Candidate, Strategy
 from .donchian_trend import DonchianTrend
 from .ema_pullback import EmaPullback
+from .keltner_trend import KeltnerTrend
+from .session_momentum import SessionMomentum
+from .tsmom import TimeSeriesMomentum
 
 REGISTRY = {
     "asian_breakout": AsianBreakout,
     "donchian_trend": DonchianTrend,
     "ema_pullback": EmaPullback,
+    "keltner_trend": KeltnerTrend,
+    "session_momentum": SessionMomentum,
+    "tsmom": TimeSeriesMomentum,
 }
 
 
@@ -22,4 +28,5 @@ def build_strategy(spec: Dict[str, Any]) -> Strategy:
     return REGISTRY[kind](spec.get("id"), spec.get("timeframe"), **spec.get("params", {}))
 
 
-__all__ = ["Candidate", "Strategy", "REGISTRY", "build_strategy", "AsianBreakout", "DonchianTrend", "EmaPullback"]
+__all__ = ["Candidate", "Strategy", "REGISTRY", "build_strategy", "AsianBreakout", "DonchianTrend", "EmaPullback",
+           "KeltnerTrend", "SessionMomentum", "TimeSeriesMomentum"]

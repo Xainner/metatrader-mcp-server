@@ -3,6 +3,7 @@ Command line: ``python -m metatrader_automation <command>``.
 
     export-data  bars from the terminal to CSV (read-only)
     backtest     strategy on a CSV: metrics, walk-forward, random baseline
+    lab          every candidate strategy against fixed pass criteria
     check        connect and show what the runner would use (no orders)
     run          the runner loop (shadow or demo, per configuration)
     report       journal + broker deals per strategy
@@ -97,6 +98,26 @@ def cmd_backtest(args) -> int:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(text, encoding="utf-8")
     print(text)
+    return 0
+
+
+def cmd_lab(args) -> int:
+    from .lab import LabSettings, run_lab, write_reports
+
+    plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    settings = LabSettings(balance=args.balance, risk_pct=args.risk_pct, min_lot_max_risk_pct=args.min_lot_max_risk,
+                           ruin_pct=args.ruin_pct)
+    if args.config:
+        cfg = RunnerConfig.load(args.config)
+        settings.filters = cfg.filters
+        settings.max_trades_per_day = cfg.risk.max_trades_per_day
+    results = run_lab(plan, settings, base_dir=args.base_dir)
+    paths = write_reports(results, settings, args.out)
+    for r in results:
+        m = r.get("metrics") or {}
+        print(f"{r['verdict']:<16} {r['strategy_id']:<22} {r['timeframe']:<4} trades={m.get('trades')} "
+              f"E[R]={m.get('expectancy_r')} PF={m.get('profit_factor')}")
+    print(json.dumps(paths))
     return 0
 
 
@@ -235,6 +256,17 @@ def main(argv=None) -> int:
     parser.add_argument("--log-file", default=None)
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("lab", help="run the strategy lab: every candidate against fixed pass criteria")
+    p.add_argument("--plan", required=True, help="JSON with data paths per timeframe and candidate specs")
+    p.add_argument("--base-dir", default=".", help="directory the plan's data paths are relative to")
+    p.add_argument("--config", default=None, help="runner config: entry filters and max trades per day")
+    p.add_argument("--balance", type=float, default=100.0)
+    p.add_argument("--risk-pct", type=float, default=2.0)
+    p.add_argument("--min-lot-max-risk", type=float, default=10.0)
+    p.add_argument("--ruin-pct", type=float, default=20.0)
+    p.add_argument("--out", default="reports/lab")
+    p.set_defaults(func=cmd_lab)
 
     p = sub.add_parser("export-data", help="export bars from the terminal to CSV (read-only)")
     p.add_argument("--symbol", default="XAUUSDm")
