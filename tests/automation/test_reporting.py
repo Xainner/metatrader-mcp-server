@@ -266,3 +266,26 @@ def test_period_facts_state_zero_totals_and_prompt_hides_format(journal, tmp_pat
     L.narrate(fake, facts, kind="weekly")
     assert "JSON" not in fake.calls[0][1] and "semanal" in fake.calls[0][1]
     assert "no que falten datos" in L.SYSTEM_PROMPT
+
+
+class WideStopBuy(AlwaysBuy):
+    strategy_id = "wide_stop"
+    default_params = {"max_stop": 3.0, "min_stop": None}
+
+
+def test_signal_dropped_by_max_stop_is_journaled_and_announced(journal, tmp_path):
+    bars = _bars()
+    cfg = RunnerConfig.from_dict({"mode": "demo", "strategies": [], "reports": {"dir": str(tmp_path / "reports")}})
+    cfg.filters = NO_FILTERS
+    n = Notifier(FakeTelegram(), start_thread=False)
+    broker = FakeBroker(bars)
+    runner = Runner(cfg, broker, journal, strategies=[WideStopBuy()], notifier=n)
+    decisions = runner.run_once(_now(bars))                    # AlwaysBuy stop is 5 USD > max_stop 3
+    assert decisions[0]["action"] == "skipped" and decisions[0]["reason"].startswith("stop 5.00 > max_stop 3.00")
+    assert broker.orders == [] and broker.previews == []
+    n.flush()
+    path, caption = n.client.photos[0]
+    assert "Señal descartada" in caption and "Stop pedido 5.00 USD" in caption and "tope 3.00" in caption
+    with open(runner.records.decisions_csv, encoding="utf-8-sig") as fh:
+        assert list(csv.DictReader(fh))[0]["action"] == "skipped"
+    assert runner.run_once(_now(bars)) == []                   # same bar: not reported twice

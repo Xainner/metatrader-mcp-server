@@ -438,8 +438,16 @@ class Runner:
             self.journal.set_last_bar(strategy.strategy_id, symbol, last_iso)
             return None
         prepared = strategy.prepare(bars)
+        strategy.last_filtered = None
         candidate = strategy.evaluate_at(prepared, len(prepared) - 1)
         decision = None
+        if candidate is None and strategy.last_filtered is not None:
+            dropped, why = strategy.last_filtered
+            self._prepared[strategy.strategy_id] = prepared
+            try:
+                decision = self._record(dropped, J.SKIPPED, why, filtered=True)
+            finally:
+                self._prepared.pop(strategy.strategy_id, None)
         if candidate is not None:
             self._prepared[strategy.strategy_id] = prepared
             try:
@@ -450,7 +458,8 @@ class Runner:
         return decision
 
     def _record(self, candidate: Candidate, action: str, reason: Optional[str] = None,
-                request_id: Optional[str] = None, result: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                request_id: Optional[str] = None, result: Optional[Dict[str, Any]] = None,
+                filtered: bool = False) -> Dict[str, Any]:
         decision = self._journal_decision(candidate, action, reason, request_id, result)
         volume = ((result or {}).get("data") or {}).get("volume")
         if self.records is not None:
@@ -464,7 +473,7 @@ class Runner:
             except Exception:
                 logger.exception("writing decisiones.csv failed")
         chart = None
-        if self.charts and action in (J.SHADOW, J.SENT):
+        if self.charts and (action in (J.SHADOW, J.SENT) or filtered):
             try:
                 chart = self._chart_builder(candidate.strategy_id, direction=candidate.direction,
                                             entry=candidate.reference_price, stop_loss=candidate.stop_loss,
@@ -474,7 +483,10 @@ class Runner:
             except Exception:
                 logger.exception("chart preparation failed")
         try:
-            self.notifier.decision(decision, candidate.as_dict(), mode=self.cfg.mode, chart=chart)
+            if filtered:
+                self.notifier.filtered(candidate.as_dict(), reason or "", chart=chart)
+            else:
+                self.notifier.decision(decision, candidate.as_dict(), mode=self.cfg.mode, chart=chart)
         except Exception:
             logger.exception("notification failed")
         return decision

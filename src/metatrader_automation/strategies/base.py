@@ -50,6 +50,8 @@ class Strategy:
     version: str = "1"
     timeframe: str = "M15"
     chart_overlays: Tuple[str, ...] = ()   # prepared columns drawn on trade charts
+    # (candidate, reason) of the last signal dropped by max_stop/min_stop; the runner reports it
+    last_filtered: Optional[Tuple["Candidate", str]] = None
     default_params: Dict[str, Any] = {}
 
     def __init__(self, strategy_id: Optional[str] = None, timeframe: Optional[str] = None, **params: Any):
@@ -94,13 +96,17 @@ class Strategy:
         # Account-aware strategies: a stop wider than ``max_stop`` (price distance; with 1 oz per 0.01 lot
         # this is the loss in USD of the minimum lot) cannot be traded by a small account, and one tighter
         # than ``min_stop`` is mostly spread. Both are skipped here so backtests count only tradeable signals.
-        distance = abs(close - stop_loss)
-        if self.params.get("max_stop") is not None and distance > float(self.params["max_stop"]):
-            return None
-        if self.params.get("min_stop") is not None and distance < float(self.params["min_stop"]):
-            return None
-        return Candidate(
+        candidate = Candidate(
             strategy_id=self.strategy_id, strategy_version=self.version, direction=direction,
             bar_time=prepared.index[i], reference_price=close, stop_loss=float(stop_loss),
             take_profit=float(take_profit), reason=reason, details=details,
         )
+        distance = abs(close - stop_loss)
+        max_stop, min_stop = self.params.get("max_stop"), self.params.get("min_stop")
+        if max_stop is not None and distance > float(max_stop):
+            self.last_filtered = (candidate, f"stop {distance:.2f} > max_stop {float(max_stop):.2f} (account size)")
+            return None
+        if min_stop is not None and distance < float(min_stop):
+            self.last_filtered = (candidate, f"stop {distance:.2f} < min_stop {float(min_stop):.2f} (mostly spread)")
+            return None
+        return candidate

@@ -289,6 +289,18 @@ class Notifier:
         elif action == "error":
             self.error(f"{sid}: {decision.get('reason')}")
 
+    def filtered(self, candidate: Dict[str, Any], reason: str, *, chart: Optional[Callable[[], Optional[str]]] = None) -> None:
+        """A signal the strategy dropped because its stop does not fit the account (or is mostly spread)."""
+        levels = (f"\nRef {candidate.get('reference_price'):.2f} · SL {candidate.get('stop_loss'):.2f}"
+                  f" · TP {candidate.get('take_profit'):.2f}")
+        why = esc(reason)
+        m = re.match(r"stop ([\d.]+) ([<>]) (max|min)_stop ([\d.]+)", reason)
+        if m:
+            why = (f"Stop pedido {m.group(1)} USD por onza, tope {m.group(4)} USD (cuenta pequeña)" if m.group(3) == "max"
+                   else f"Stop pedido {m.group(1)} USD, mínimo {m.group(4)} USD (sería casi solo spread)")
+        self._post_maybe_chart(f"🚫 <b>Señal descartada</b> · {esc(candidate.get('strategy_id'))} "
+                               f"{esc(candidate.get('direction'))}{levels}\n{why}\n<i>No se envió ninguna orden.</i>", chart)
+
     def _post_maybe_chart(self, text: str, chart: Optional[Callable[[], Optional[str]]]) -> None:
         if chart is None:
             self.post(text)
