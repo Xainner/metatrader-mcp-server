@@ -109,6 +109,34 @@ def test_narrate_discards_invented_figures():
     assert text is None and bad == ["9.9"]
 
 
+class SequenceLLM:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.last_finish = None
+        self.calls = 0
+
+    def chat(self, system, user, *, scope, max_tokens=700):
+        self.calls += 1
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        self.last_finish = reply[1]
+        return reply[0]
+
+
+@pytest.mark.parametrize("first", [("", "stop"), ("Donchian descartó sus 4 señales,", "stop"),
+                                   ("Texto completo.", "length"), RuntimeError("LLM HTTP 429: slow down")])
+def test_narrate_retries_incomplete_or_failed_answers(first):
+    client = SequenceLLM([first, ("Semana sin actividad.", "stop")])
+    text, bad = L.narrate(client, {}, kind="weekly", retry_wait=0)
+    assert text == "Semana sin actividad." and client.calls == 2
+
+
+def test_narrate_gives_up_after_two_incomplete_answers():
+    client = SequenceLLM([("", "stop"), ("cortado a la mitad", "stop")])
+    assert L.narrate(client, {}, kind="weekly", retry_wait=0) == (None, [])
+
+
 def test_llm_client_sends_session_header(monkeypatch):
     seen = {}
 
@@ -224,3 +252,17 @@ def test_weekly_report_sends_workbook_once(journal, tmp_path):
     path, caption = n.client.documents[0]
     assert path.endswith("semana_2026-W02.xlsx") and "2 operaciones" in caption
     assert any(c.startswith("📈 Saldo") for _, c in n.client.photos)
+
+
+def test_period_facts_state_zero_totals_and_prompt_hides_format(journal, tmp_path):
+    bars = _bars()
+    runner, _ = _runner(journal, FakeBroker(bars), tmp_path)
+    now = datetime.now(timezone.utc)
+    facts = runner._period_facts(now - timedelta(days=7), now)
+    assert facts["totales"] == {"decisiones": 0, "senales": 0, "ordenes_enviadas": 0,
+                                "operaciones_cerradas": 0, "neto_estrategias": 0.0}
+    assert facts["estrategias_activas"] == ["always_buy"] and facts["por_estrategia"] == {}
+    fake = FakeLLM("Sin actividad.")
+    L.narrate(fake, facts, kind="weekly")
+    assert "JSON" not in fake.calls[0][1] and "semanal" in fake.calls[0][1]
+    assert "no que falten datos" in L.SYSTEM_PROMPT

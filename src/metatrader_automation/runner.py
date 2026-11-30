@@ -277,8 +277,15 @@ class Runner:
                 s["ganadas"] = s.get("ganadas", 0) + (1 if net > 0 else 0)
         for s in per.values():
             s["motivos_descarte"] = dict(sorted(s["motivos_descarte"].items(), key=lambda kv: -kv[1])[:5])
+        totals = {"decisiones": sum(sum(s["acciones"].values()) for s in per.values()),
+                  "senales": sum(1 for d in decisions if d["action"] == J.SIGNAL),
+                  "ordenes_enviadas": sum(1 for d in decisions if d["action"] == J.SENT),
+                  "operaciones_cerradas": sum(s.get("cerradas", 0) for s in per.values()),
+                  "neto_estrategias": round(sum(s.get("neto", 0.0) for s in per.values()), 2)}
         return {"simbolo": self.cfg.symbol, "modo": self.cfg.mode, "desde_utc": start.strftime("%Y-%m-%d"),
-                "hasta_utc": (end - timedelta(seconds=1)).strftime("%Y-%m-%d"), "estrategias": per}
+                "hasta_utc": (end - timedelta(seconds=1)).strftime("%Y-%m-%d"),
+                "estrategias_activas": [s.strategy_id for s in self.strategies], "totales": totals,
+                "por_estrategia": per}
 
     def _daily_summary(self, now: datetime, account: Dict[str, Any]) -> None:
         """Once per UTC day, summarize the previous day from the journal and the account deals."""
@@ -369,7 +376,7 @@ class Runner:
         facts = self._period_facts(start, monday)
         facts["saldo_actual"] = round(float(account.get("balance", 0)), 2)
         narrative = self._narrative(facts, "weekly")
-        if narrative is not None and facts["estrategias"]:
+        if narrative is not None and facts["por_estrategia"]:
             self.notifier.post_media("text", "", narrative)
 
     def heartbeat_state(self) -> Dict[str, Any]:

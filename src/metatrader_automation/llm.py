@@ -18,6 +18,7 @@ report kind also lets the provider reuse its prompt cache.
 import json
 import logging
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -27,13 +28,18 @@ logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = (
     "Eres el analista de un bot de trading automático de oro (XAUUSD) en una cuenta DEMO. "
     "Escribes en español, claro y breve, para el dueño del bot. "
-    "Usa SOLO las cifras del JSON que recibes; no calcules cifras nuevas, no estimes, no redondees distinto. "
+    "Usa SOLO las cifras de los datos que recibes; no calcules cifras nuevas, no estimes, no redondees distinto. "
     "No des consejos de inversión ni predicciones de precio. "
     "Describe qué hizo cada estrategia, qué funcionó, qué no, y los motivos de descarte más frecuentes. "
-    "Si hay pocos datos, dilo. Máximo 900 caracteres, sin tablas, sin markdown."
+    "Los datos son completos: un total en 0 significa que no hubo actividad, no que falten datos. "
+    "Un periodo sin señales es normal (las estrategias esperan condiciones concretas); dilo en una o dos frases, "
+    "sin sugerir fallos, revisiones ni problemas de conexión. "
+    "No menciones JSON, campos, el sistema ni cómo recibiste los datos. "
+    "Máximo 900 caracteres, sin tablas, sin markdown."
 )
 
 _NUMBER = re.compile(r"(?<![\w.])-?\d+(?:[.,]\d+)?")
+_COMPLETE_END = (".", "!", "?", "…", ")", "»", '"')
 
 
 class LLMClient:
@@ -46,6 +52,7 @@ class LLMClient:
         self.model = model
         self.session_prefix = session_prefix
         self.timeout = timeout
+        self.last_finish: Optional[str] = None
 
     @classmethod
     def from_settings(cls, settings: Dict[str, Any]) -> "LLMClient":
@@ -67,8 +74,9 @@ class LLMClient:
                 data = json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"LLM HTTP {exc.code}: {exc.read().decode()[:200]}") from exc
-        content = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
-        return content.strip()
+        choice = (data.get("choices") or [{}])[0]
+        self.last_finish = choice.get("finish_reason")
+        return (choice.get("message", {}).get("content") or "").strip()
 
 
 def _fact_numbers(value: Any, out: Set[float]) -> None:
@@ -104,14 +112,32 @@ def unknown_numbers(text: str, facts: Dict[str, Any]) -> List[str]:
     return bad
 
 
-def narrate(client: LLMClient, facts: Dict[str, Any], *, kind: str) -> Tuple[Optional[str], List[str]]:
-    """(text, unknown numbers). ``text`` is None when the narrative failed the number check."""
-    user = (f"Informe {kind}. Datos calculados por el sistema (JSON):\n"
+def is_complete(text: str, finish_reason: Optional[str]) -> bool:
+    """The provider sometimes returns an empty or cut text; only a finished answer is sent."""
+    return bool(text) and finish_reason in (None, "stop") and text.rstrip().endswith(_COMPLETE_END)
+
+
+def narrate(client: LLMClient, facts: Dict[str, Any], *, kind: str, attempts: int = 2,
+            retry_wait: float = 15.0) -> Tuple[Optional[str], List[str]]:
+    """(text, unknown numbers). ``text`` is None when no complete answer passed the number check."""
+    label = {"daily": "diario", "weekly": "semanal"}.get(kind, kind)
+    user = (f"Informe {label}. Datos del periodo:\n"
             f"{json.dumps(facts, ensure_ascii=False, default=str)}\n"
             "Escribe el informe.")
-    text = client.chat(SYSTEM_PROMPT, user, scope=f"report_{kind}")
-    bad = unknown_numbers(text, facts)
-    if bad:
-        logger.warning("LLM %s report discarded, numbers not in facts: %s", kind, bad[:10])
-        return None, bad
-    return text, []
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(retry_wait)
+        try:
+            text = client.chat(SYSTEM_PROMPT, user, scope=f"report_{kind}")
+        except RuntimeError as exc:  # HTTP errors such as 429: retry once, then give up
+            logger.warning("LLM %s report call failed: %s", kind, exc)
+            continue
+        if not is_complete(text, getattr(client, "last_finish", None)):
+            logger.warning("LLM %s report incomplete (finish=%s, %d chars)", kind, getattr(client, "last_finish", None), len(text))
+            continue
+        bad = unknown_numbers(text, facts)
+        if bad:
+            logger.warning("LLM %s report discarded, numbers not in facts: %s", kind, bad[:10])
+            return None, bad
+        return text, []
+    return None, []
