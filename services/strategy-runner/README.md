@@ -82,3 +82,5 @@ metatrader-strategy-runner lab --plan lab-plan.json --config runner-config.json 
 ```
 
 Escribe `reports/lab/LAB.md`, `lab-ranking.csv` y `lab-results.json`. Conviene repetirlo con datos frescos cada mes y antes de cambiar la lista de estrategias del runner.
+
+`lab-plan-intraday.json` prueba candidatas M1/M5 para la cuenta de 100 USD (`orb_breakout`, `vwap_pullback` y variantes intradía). En estas estrategias `max_stop` (USD por onza) descarta señales cuyo stop no cabe en la cuenta: con 0.01 lote (1 onza) es la pérdida en USD del lote mínimo, así que 8 equivale al 8% de 100 USD. `min_stop` descarta stops que serían casi solo spread. MT5 entrega como máximo 100000 velas por exportación (unos 3.5 meses en M1); para más historia hay que subir «Máx. barras en el gráfico» en el terminal.

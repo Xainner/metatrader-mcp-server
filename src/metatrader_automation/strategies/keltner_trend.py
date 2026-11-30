@@ -32,6 +32,8 @@ class KeltnerTrend(Strategy):
         "atr_period": 20,
         "stop_atr": 2.0,
         "target_atr": 4.0,
+        "max_stop": None,            # optional: skip stops wider than this (USD per oz)
+        "min_stop": None,
     }
 
     @property

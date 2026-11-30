@@ -1,0 +1,20 @@
+{
+  "_comment": "M1/M5 candidates for a 100 USD account: max_stop 8 USD per oz keeps the minimum lot (0.01) at or below 8% of the balance; min_stop 1 USD avoids stops that are mostly spread. MT5 serves at most 100000 bars per export, so M1 covers about 3.5 months.",
+  "data": {
+    "M1": "data/xauusdm-m1-recent.csv",
+    "M5": "data/xauusdm-m5-recent.csv"
+  },
+  "candidates": [
+    {"type": "orb_breakout", "id": "orb_london_m5"},
+    {"type": "orb_breakout", "id": "orb_ny_m5", "params": {"session_open": "13:30"}},
+    {"type": "orb_breakout", "id": "orb_london_m1", "timeframe": "M1", "params": {"range_minutes": 15}},
+    {"type": "orb_breakout", "id": "orb_ny_m1", "timeframe": "M1", "params": {"session_open": "13:30", "range_minutes": 15}},
+    {"type": "vwap_pullback"},
+    {"type": "vwap_pullback", "timeframe": "M1"},
+    {"type": "session_momentum", "timeframe": "M5", "params": {"ema_trend": 600, "atr_period": 60, "max_stop": 8.0, "min_stop": 1.0}},
+    {"type": "keltner_trend", "timeframe": "M5", "params": {"max_stop": 8.0, "min_stop": 1.0}},
+    {"type": "keltner_trend", "timeframe": "M1", "params": {"max_stop": 8.0, "min_stop": 1.0}},
+    {"type": "ema_pullback", "timeframe": "M5"},
+    {"type": "ema_pullback", "timeframe": "M1"}
+  ]
+}

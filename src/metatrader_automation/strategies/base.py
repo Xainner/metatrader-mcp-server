@@ -91,6 +91,14 @@ class Strategy:
         valid = stop_loss < close < take_profit if direction == "BUY" else take_profit < close < stop_loss
         if not valid:
             return None
+        # Account-aware strategies: a stop wider than ``max_stop`` (price distance; with 1 oz per 0.01 lot
+        # this is the loss in USD of the minimum lot) cannot be traded by a small account, and one tighter
+        # than ``min_stop`` is mostly spread. Both are skipped here so backtests count only tradeable signals.
+        distance = abs(close - stop_loss)
+        if self.params.get("max_stop") is not None and distance > float(self.params["max_stop"]):
+            return None
+        if self.params.get("min_stop") is not None and distance < float(self.params["min_stop"]):
+            return None
         return Candidate(
             strategy_id=self.strategy_id, strategy_version=self.version, direction=direction,
             bar_time=prepared.index[i], reference_price=close, stop_loss=float(stop_loss),

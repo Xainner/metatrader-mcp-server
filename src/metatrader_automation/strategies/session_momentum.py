@@ -36,6 +36,8 @@ class SessionMomentum(Strategy):
         "atr_period": 24,
         "stop_atr": 1.5,
         "reward_risk": 1.5,
+        "max_stop": None,            # optional: skip stops wider than this (USD per oz)
+        "min_stop": None,
     }
 
     @property

@@ -90,3 +90,47 @@ def test_run_lab_writes_reports(tmp_path):
     paths = write_reports(results, settings, str(tmp_path / "out"))
     assert "keltner_trend_h1" in open(paths["md"], encoding="utf-8").read()
     assert json.load(open(paths["json"], encoding="utf-8"))["meta"]["criteria"]["min_t_stat"] == 2.0
+
+
+def test_orb_breakout_signals_first_close_beyond_range_once():
+    from metatrader_automation.strategies import OpeningRangeBreakout
+
+    s = OpeningRangeBreakout(range_minutes=15, entry_minutes=60, max_stop=8.0, min_stop=1.0)
+    rows = [(2000.0, 2000.5, 1999.5, 2000.0)] * (7 * 12)             # 00:00-07:00 quiet M5 bars
+    rows += [(2000.0, 2002.0, 1998.0, 2000.0)] * 3                     # 07:00-07:15 range 1998-2002
+    rows += [(2000.0, 2001.0, 1999.0, 2000.5), (2000.5, 2003.5, 2000.4, 2003.0),   # first close above
+             (2003.0, 2004.0, 2002.5, 2003.5)]                         # second close above: no signal
+    prepared = s.prepare(bars_from_ohlc(rows, start="2025-01-06 00:00", freq="5min"))
+    hits = [s.evaluate_at(prepared, i) for i in range(len(prepared))]
+    hits = [c for c in hits if c is not None]
+    assert len(hits) == 1 and hits[0].direction == "BUY"
+    assert hits[0].stop_loss == pytest.approx(1998.0)
+    assert hits[0].take_profit == pytest.approx(2003.0 + 1.5 * 5.0)
+
+
+def test_max_stop_skips_signals_too_wide_for_the_account():
+    from metatrader_automation.strategies import OpeningRangeBreakout
+
+    s = OpeningRangeBreakout(range_minutes=15, entry_minutes=60, max_stop=3.0)
+    rows = [(2000.0, 2000.5, 1999.5, 2000.0)] * (7 * 12)
+    rows += [(2000.0, 2002.0, 1998.0, 2000.0)] * 3
+    rows += [(2000.5, 2003.5, 2000.4, 2003.0)]                         # stop 5.0 > max_stop 3.0
+    prepared = s.prepare(bars_from_ohlc(rows, start="2025-01-06 00:00", freq="5min"))
+    assert all(s.evaluate_at(prepared, i) is None for i in range(len(prepared)))
+
+
+def test_vwap_pullback_buys_dip_to_rising_vwap():
+    from metatrader_automation.strategies import VwapPullback
+
+    s = VwapPullback(slope_bars=3, swing_bars=3, atr_period=3, min_stop=None)
+    rows = [(2000.0, 2000.3, 1999.7, 2000.0)] * (7 * 12)
+    price = 2000.0
+    for _ in range(12):                                                # session rally from 07:00
+        rows.append((price, price + 1.2, price - 0.1, price + 1.0))
+        price += 1.0
+    prepared = s.prepare(bars_from_ohlc(rows, start="2025-01-06 00:00", freq="5min"))
+    vwap = prepared["vwap"].iloc[-1]
+    rows.append((price, price + 0.2, vwap - 0.3, price - 0.5))         # dips through VWAP, closes above
+    prepared = s.prepare(bars_from_ohlc(rows, start="2025-01-06 00:00", freq="5min"))
+    c = s.evaluate_at(prepared, len(prepared) - 1)
+    assert c is not None and c.direction == "BUY" and c.stop_loss < vwap
