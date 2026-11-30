@@ -40,6 +40,7 @@ class RunnerConfig:
     stale_grace_seconds: float = 180.0
     risk: RunnerRisk = field(default_factory=RunnerRisk)
     filters: EntryFilters = field(default_factory=EntryFilters)
+    notify: Optional[Dict[str, Any]] = None   # {"secrets_file", "skip_summary_minutes", "heartbeat": {...}}
     strategies: List[Dict[str, Any]] = field(default_factory=lambda: [
         {"type": "asian_breakout"}, {"type": "donchian_trend"}, {"type": "ema_pullback"}])
 

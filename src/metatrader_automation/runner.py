@@ -23,11 +23,16 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
+from metatrader_client.strategy import strategy_magic
+
 from . import journal as J
 from .broker import Broker
 from .config import RunnerConfig
 from .journal import Journal
+from .notify import NullNotifier, Notifier, esc
 from .strategies import Candidate, Strategy
+
+DEAL_EXIT_ENTRIES = (1, 2, 3)   # DEAL_ENTRY_OUT, INOUT, OUT_BY
 
 logger = logging.getLogger(__name__)
 
@@ -48,17 +53,22 @@ def _summary(result: Dict[str, Any]) -> Dict[str, Any]:
 
 class Runner:
     def __init__(self, config: RunnerConfig, broker: Broker, journal: Journal,
-                 strategies: Optional[List[Strategy]] = None):
+                 strategies: Optional[List[Strategy]] = None, notifier: Optional[Notifier] = None):
         self.cfg = config
         self.broker = broker
         self.journal = journal
         self.strategies = strategies if strategies is not None else config.build_strategies()
+        self.notifier = notifier or NullNotifier()
+        self.last_account: Optional[Dict[str, Any]] = None
+        self.last_pass_at: Optional[float] = None
+        self.failures = 0
 
     # ------------------------------------------------------------------
     def run_once(self, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
         """One pass over every strategy. Returns the decisions taken in this pass."""
         now = now or datetime.now(timezone.utc)
         account = self.broker.account()
+        self.last_account = account
         if self.cfg.mode == "demo" and account.get("mode") != "demo":
             raise RuntimeError(f"account mode is {account.get('mode')!r}: the runner only sends orders on demo accounts")
         day = now.date().isoformat()
@@ -70,6 +80,7 @@ class Runner:
                 reason = f"equity {drop_pct:.2f}% below day start (stop {self.cfg.risk.daily_loss_stop_pct}%)"
                 self.journal.halt_day(day, reason)
                 logger.warning("daily loss stop: %s", reason)
+                self.notifier.halted(reason)
                 state = self.journal.day(day)
 
         decisions = []
@@ -81,7 +92,81 @@ class Runner:
                 decision = {"strategy_id": strategy.strategy_id, "action": J.ERROR, "reason": str(exc)}
             if decision:
                 decisions.append(decision)
+        for step in (self._report_closed, self._daily_summary):
+            try:
+                step(now, account)
+            except Exception:  # reporting must never stop trading
+                logger.exception("%s failed", step.__name__)
+        self.last_pass_at = time.time()
         return decisions
+
+    # ------------------------------------------------------------------ reporting
+    def _magics(self) -> Dict[int, str]:
+        return {strategy_magic(s.strategy_id): s.strategy_id for s in self.strategies}
+
+    def _report_closed(self, now: datetime, account: Dict[str, Any]) -> None:
+        """Notify each closing deal of a runner strategy once (persistent cursor by deal ticket)."""
+        deals = self.broker.deals(now - timedelta(days=3))
+        if deals is None:
+            return
+        magics = self._magics()
+        last = self.journal.get("last_closed_deal_ticket")
+        tickets = [int(d.get("ticket", 0)) for d in deals]
+        if last is None:  # first run: start from the current history without notifying old deals
+            self.journal.put("last_closed_deal_ticket", str(max(tickets, default=0)))
+            return
+        last_ticket = int(last)
+        for d in sorted(deals, key=lambda x: int(x.get("ticket", 0))):
+            ticket = int(d.get("ticket", 0))
+            if ticket <= last_ticket:
+                continue
+            sid = magics.get(int(d.get("magic", 0) or 0))
+            if sid and int(d.get("entry", -1)) in DEAL_EXIT_ENTRIES:
+                self.notifier.closed(d, sid, account.get("balance"))
+            last_ticket = ticket
+        self.journal.put("last_closed_deal_ticket", str(last_ticket))
+
+    def _daily_summary(self, now: datetime, account: Dict[str, Any]) -> None:
+        """Once per UTC day, summarize the previous day from the journal and the account deals."""
+        yesterday = (now.date() - timedelta(days=1)).isoformat()
+        if self.journal.get("daily_summary_day") == yesterday:
+            return
+        info = self.journal.day(yesterday)
+        if info["start_balance"] is None:
+            return
+        start = datetime.fromisoformat(yesterday).replace(tzinfo=timezone.utc)
+        end = start + timedelta(days=1)
+        decisions = self.journal.decisions(since_epoch=start.timestamp(), until_epoch=end.timestamp(), limit=100000)
+        per: Dict[str, Dict[str, int]] = {}
+        for d in decisions:
+            per.setdefault(d["strategy_id"], {}).setdefault(d["action"], 0)
+            per[d["strategy_id"]][d["action"]] += 1
+        deals = self.broker.deals(start, end) or []
+        magics = self._magics()
+        closed = [d for d in deals if magics.get(int(d.get("magic", 0) or 0)) and int(d.get("entry", -1)) in DEAL_EXIT_ENTRIES]
+        net = sum(float(d.get("profit", 0)) + float(d.get("commission", 0)) + float(d.get("swap", 0)) + float(d.get("fee", 0) or 0)
+                  for d in deals if magics.get(int(d.get("magic", 0) or 0)))
+        lines = [f"📊 <b>Resumen {yesterday} (UTC)</b> · {self.cfg.symbol} · modo {self.cfg.mode}",
+                 f"Saldo al inicio del día: {info['start_balance']:.2f} · ahora: {account.get('balance', 0):.2f}",
+                 f"Posiciones cerradas: {len(closed)} · P&amp;L estrategias: {net:+.2f}"]
+        if info["halted"]:
+            lines.append(f"🛑 Día detenido: {esc(info['halt_reason'])}")
+        labels = {"signal": "señales", "shadow": "sombra", "sent": "enviadas", "skipped": "descartadas",
+                  "rejected": "rechazadas", "error": "errores"}
+        for sid in sorted(per):
+            parts = [f"{labels.get(k, k)} {v}" for k, v in sorted(per[sid].items())]
+            lines.append(f"• {esc(sid)}: " + ", ".join(parts))
+        if not per:
+            lines.append("Sin señales ese día.")
+        self.notifier.daily_summary("\n".join(lines))
+        self.journal.put("daily_summary_day", yesterday)
+
+    def heartbeat_state(self) -> Dict[str, Any]:
+        account = self.last_account or {}
+        return {"status": "running", "sent_at": time.time(), "last_pass_at": self.last_pass_at,
+                "consecutive_failures": self.failures, "mode": self.cfg.mode, "symbol": self.cfg.symbol,
+                "account_mode": account.get("mode"), "balance": account.get("balance"), "equity": account.get("equity"),
+                "strategies": [s.strategy_id for s in self.strategies]}
 
     # ------------------------------------------------------------------
     def _evaluate(self, strategy: Strategy, now: datetime, account: Dict[str, Any], state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -107,6 +192,15 @@ class Runner:
 
     def _record(self, candidate: Candidate, action: str, reason: Optional[str] = None,
                 request_id: Optional[str] = None, result: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        decision = self._journal_decision(candidate, action, reason, request_id, result)
+        try:
+            self.notifier.decision(decision, candidate.as_dict(), mode=self.cfg.mode)
+        except Exception:
+            logger.exception("notification failed")
+        return decision
+
+    def _journal_decision(self, candidate: Candidate, action: str, reason: Optional[str],
+                          request_id: Optional[str], result: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         self.journal.record(mode=self.cfg.mode, strategy_id=candidate.strategy_id, symbol=self.cfg.symbol,
                             bar_time=candidate.bar_time.isoformat(), direction=candidate.direction, action=action,
                             reason=reason, request_id=request_id, candidate=candidate.as_dict(), result=result)
@@ -203,20 +297,30 @@ class Runner:
     def loop(self, *, iterations: Optional[int] = None) -> None:
         """Poll until interrupted (or ``iterations`` passes)."""
         done = 0
-        failures = 0
         while iterations is None or done < iterations:
             try:
                 self.run_once()
-                failures = 0
+                if self.failures >= 3:
+                    self.notifier.recovered(self.failures)
+                self.failures = 0
             except RuntimeError as exc:
                 if "only sends orders on demo" in str(exc):
                     logger.error("%s; stopping", exc)
+                    self.notifier.error(str(exc))
                     raise
-                failures += 1
-                logger.exception("pass failed (%d in a row)", failures)
+                self._failed(exc)
+            except Exception as exc:
+                self._failed(exc)
+            try:
+                self.notifier.tick(self.heartbeat_state())
             except Exception:
-                failures += 1
-                logger.exception("pass failed (%d in a row)", failures)
+                logger.exception("notifier tick failed")
             done += 1
             if iterations is None or done < iterations:
-                time.sleep(min(self.cfg.poll_seconds * (2 ** min(failures, 4)), 300))
+                time.sleep(min(self.cfg.poll_seconds * (2 ** min(self.failures, 4)), 300))
+
+    def _failed(self, exc: Exception) -> None:
+        self.failures += 1
+        logger.exception("pass failed (%d in a row)", self.failures)
+        if self.failures == 3:
+            self.notifier.error(f"3 pases seguidos fallaron: {exc}")

@@ -24,13 +24,33 @@
   },
   "filters": {
     "max_spread_points": 400,
-    "blocked_hours": [[20, 23]],
+    "blocked_hours": [
+      [
+        20,
+        23
+      ]
+    ],
     "friday_cutoff_hour": 19,
     "monday_start_hour": 1
   },
+  "notify": {
+    "secrets_file": "secrets/aurum-sentinel.json",
+    "skip_summary_minutes": 60,
+    "heartbeat": {
+      "ssh_host": "casa3090",
+      "path": "/home/<user>/apps/aurum-sentinel/state/heartbeat.json",
+      "interval_seconds": 60
+    }
+  },
   "strategies": [
-    {"type": "asian_breakout"},
-    {"type": "donchian_trend"},
-    {"type": "ema_pullback"}
+    {
+      "type": "asian_breakout"
+    },
+    {
+      "type": "donchian_trend"
+    },
+    {
+      "type": "ema_pullback"
+    }
   ]
 }

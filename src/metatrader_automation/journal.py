@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS decisions (
     result TEXT
 );
 CREATE INDEX IF NOT EXISTS decisions_by_strategy ON decisions (strategy_id, created_at);
+CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
 CREATE TABLE IF NOT EXISTS days (
     day TEXT PRIMARY KEY,
     start_balance REAL,
@@ -94,9 +98,21 @@ class Journal:
             (strategy_id, symbol, action, since_epoch)).fetchone()
         return int(row[0])
 
-    def decisions(self, *, since_epoch: float = 0.0, strategy_id: Optional[str] = None, limit: int = 1000) -> List[Dict[str, Any]]:
+    def get(self, key: str) -> Optional[str]:
+        row = self._db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def put(self, key: str, value: str) -> None:
+        self._db.execute("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         (key, value))
+
+    def decisions(self, *, since_epoch: float = 0.0, until_epoch: Optional[float] = None,
+                  strategy_id: Optional[str] = None, limit: int = 1000) -> List[Dict[str, Any]]:
         sql = "SELECT id, created_at, mode, strategy_id, symbol, bar_time, direction, action, reason, request_id, candidate, result FROM decisions WHERE created_at>=?"
         args: List[Any] = [since_epoch]
+        if until_epoch is not None:
+            sql += " AND created_at<?"
+            args.append(until_epoch)
         if strategy_id:
             sql += " AND strategy_id=?"
             args.append(strategy_id)

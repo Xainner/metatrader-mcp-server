@@ -43,6 +43,9 @@ class FakeBroker(Broker):
     def min_volume(self, symbol):
         return 0.01
 
+    def deals(self, since, until=None):
+        return list(getattr(self, "deal_list", []))
+
     def account(self):
         return dict(self.acct)
 

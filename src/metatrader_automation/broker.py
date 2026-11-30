@@ -47,6 +47,10 @@ class Broker:
     def min_volume(self, symbol: str) -> float:
         raise NotImplementedError
 
+    def deals(self, since: datetime, until: Optional[datetime] = None) -> Optional[List[Dict[str, Any]]]:
+        """Account deals (all magics) since ``since``, or None if they cannot be read."""
+        raise NotImplementedError
+
     def preview(self, **kwargs) -> Dict[str, Any]:
         raise NotImplementedError
 

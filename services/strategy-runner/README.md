@@ -13,6 +13,8 @@ Paquete `metatrader_automation` (en `src/`). Evalúa estrategias deterministas s
 | `journal.py` | SQLite con cada señal y la razón de cada decisión. Es aparte del `state.sqlite3` del MCP. |
 | `report.py` | Decisiones del diario y deals reales del bróker agrupados por el magic de cada estrategia. |
 
+Avisos por Telegram y vigilante del latido: ver [Aurum Sentinel](../aurum-sentinel/README.md).
+
 El MCP demo expone `get_strategy_runner_report(days)` (solo lectura), para que Rinari revise señales, descartes, rechazos y resultados.
 
 ## Seguridad

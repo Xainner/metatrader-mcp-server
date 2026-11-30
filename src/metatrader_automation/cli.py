@@ -13,6 +13,7 @@ import json
 import logging
 import logging.handlers
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -125,24 +126,81 @@ def cmd_check(args) -> int:
 def cmd_run(args) -> int:
     from .broker import MT5Broker
     from .journal import Journal
+    from .notify import build_notifier
     from .runner import Runner
 
     cfg = RunnerConfig.load(args.config)
-    logger.info("runner starting: mode=%s symbol=%s strategies=%s", cfg.mode, cfg.symbol,
-                [s.strategy_id for s in cfg.build_strategies()])
-    client = _client(cfg)
+    strategy_ids = [s.strategy_id for s in cfg.build_strategies()]
+    logger.info("runner starting: mode=%s symbol=%s strategies=%s", cfg.mode, cfg.symbol, strategy_ids)
+    notifier = build_notifier(None if args.once else cfg.notify, label=cfg.symbol)
+    reason = "detenido"
+    try:
+        client = _client(cfg)
+    except Exception as exc:
+        notifier.error(f"no se pudo conectar con MT5: {exc}")
+        notifier.flush()
+        raise
     journal = Journal(cfg.journal_db)
     try:
-        runner = Runner(cfg, MT5Broker(client, server_utc_offset_seconds=cfg.server_utc_offset_seconds), journal)
+        broker = MT5Broker(client, server_utc_offset_seconds=cfg.server_utc_offset_seconds)
+        runner = Runner(cfg, broker, journal, notifier=notifier)
         if args.once:
             print(json.dumps(runner.run_once(), indent=2, default=str))
         else:
+            notifier.started(mode=cfg.mode, account=broker.account(), strategies=strategy_ids)
             runner.loop()
     except KeyboardInterrupt:
         logger.info("runner stopped by user")
+        reason = "Detenido desde la consola (Ctrl+C)."
+    except Exception as exc:
+        reason = f"Se detuvo por un error: {exc}"
+        raise
     finally:
+        if not args.once:
+            notifier.stopped(reason)
+            notifier.flush()
         journal.close()
         client.disconnect()
+    return 0
+
+
+def cmd_notify_stop(args) -> int:
+    """Announce a manual stop: Telegram message and a 'stopped' heartbeat so the watchdog does not alarm."""
+    from .notify import build_notifier
+
+    cfg = RunnerConfig.load(args.config)
+    notifier = build_notifier(cfg.notify, label=cfg.symbol)
+    if notifier.heartbeat is not None:
+        notifier.heartbeat.send({"status": "stopped", "sent_at": time.time(), "reason": args.reason, "mode": cfg.mode})
+    notifier.stopped(args.reason)
+    notifier.flush()
+    return 0
+
+
+def cmd_notify_setup(args) -> int:
+    """Find the chat id from the messages sent to the bot, store it in the secrets file and send a test."""
+    from .notify import TelegramClient
+
+    with open(args.secrets, encoding="utf-8-sig") as fh:
+        secrets = json.load(fh)
+    client = TelegramClient(secrets.get("bot_token", ""))
+    me = client.call("getMe")
+    chats = {}
+    for update in client.call("getUpdates") or []:
+        message = update.get("message") or update.get("edited_message") or {}
+        chat = message.get("chat") or {}
+        if chat.get("type") == "private":
+            chats[chat["id"]] = chat.get("first_name") or chat.get("username") or ""
+    print(json.dumps({"bot": "@" + me.get("username", ""), "private_chats": [{"id": k, "name": v} for k, v in chats.items()]}, indent=2))
+    if len(chats) != 1:
+        print("Send one message to the bot from your Telegram account and run this again (exactly one private chat is needed).")
+        return 1
+    secrets["chat_id"] = next(iter(chats))
+    with open(args.secrets, "w", encoding="utf-8") as fh:
+        json.dump(secrets, fh, indent=2)
+    client.chat_id = secrets["chat_id"]
+    client.send("✅ <b>Aurum Sentinel</b> conectado. Aquí llegarán los avisos del runner de XAUUSDm.")
+    print("chat_id stored and test message sent")
     return 0
 
 
@@ -217,6 +275,15 @@ def main(argv=None) -> int:
         if name == "run":
             p.add_argument("--once", action="store_true", help="one pass, then exit")
         p.set_defaults(func=func)
+
+    p = sub.add_parser("notify-stop", help="announce a manual stop (Telegram + stopped heartbeat)")
+    p.add_argument("--config", required=True)
+    p.add_argument("--reason", default="Detenido manualmente (Stop-Runner).")
+    p.set_defaults(func=cmd_notify_stop)
+
+    p = sub.add_parser("notify-setup", help="store the Telegram chat id and send a test message")
+    p.add_argument("--secrets", required=True)
+    p.set_defaults(func=cmd_notify_setup)
 
     p = sub.add_parser("report", help="journal and broker results per strategy")
     p.add_argument("--config", required=True)
