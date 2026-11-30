@@ -264,6 +264,9 @@ def build_notifier(settings: Optional[Dict[str, Any]], *, label: str) -> Notifie
     if not settings:
         return NullNotifier()
     client = TelegramClient.from_secrets(settings["secrets_file"]) if settings.get("secrets_file") else None
+    if client is not None and client.chat_id is None:
+        logger.warning("Telegram chat_id missing in %s: run notify-setup; notifications disabled", settings["secrets_file"])
+        client = None
     hb = settings.get("heartbeat")
     heartbeat = SshHeartbeat(hb["ssh_host"], hb["path"], interval_seconds=hb.get("interval_seconds", 60)) if hb else None
     return Notifier(client, label=label, heartbeat=heartbeat,
