@@ -43,6 +43,9 @@ class FakeBroker(Broker):
     def min_volume(self, symbol):
         return 0.01
 
+    def tick_size(self, symbol):
+        return getattr(self, "tick", None)
+
     def deals(self, since, until=None):
         return list(getattr(self, "deal_list", []))
 

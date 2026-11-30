@@ -20,9 +20,11 @@ trading decisions of a pass. Rendering and network calls run in the
 notifier's background thread; a reporting failure never blocks an order.
 """
 
+import dataclasses
 import logging
 import re
 import time
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -40,6 +42,14 @@ from .records import DEAL_REASONS, Records, utc_iso
 from .strategies import Candidate, Strategy
 
 DEAL_EXIT_ENTRIES = (1, 2, 3)   # DEAL_ENTRY_OUT, INOUT, OUT_BY
+
+
+def round_to_tick(price: float, tick: Optional[float]) -> float:
+    """Nearest multiple of ``tick`` (the broker rejects stops with more precision than the symbol)."""
+    if not tick:
+        return price
+    digits = max(0, -Decimal(repr(tick)).normalize().as_tuple().exponent)
+    return round(round(price / tick) * tick, digits)
 
 logger = logging.getLogger(__name__)
 
@@ -455,6 +465,10 @@ class Runner:
 
     def _handle(self, strategy: Strategy, c: Candidate, now: datetime, account: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
         symbol, risk = self.cfg.symbol, self.cfg.risk
+        tick = self.broker.tick_size(symbol)
+        if tick:
+            c = dataclasses.replace(c, stop_loss=round_to_tick(c.stop_loss, tick),
+                                    take_profit=round_to_tick(c.take_profit, tick))
         self.journal.record(mode=self.cfg.mode, strategy_id=c.strategy_id, symbol=symbol, bar_time=c.bar_time.isoformat(),
                             direction=c.direction, action=J.SIGNAL, reason=c.reason, candidate=c.as_dict())
 

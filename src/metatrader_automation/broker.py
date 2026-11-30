@@ -47,6 +47,10 @@ class Broker:
     def min_volume(self, symbol: str) -> float:
         raise NotImplementedError
 
+    def tick_size(self, symbol: str) -> Optional[float]:
+        """Smallest price step of ``symbol`` (stop and target must be multiples of it), or None if unknown."""
+        return None
+
     def deals(self, since: datetime, until: Optional[datetime] = None) -> Optional[List[Dict[str, Any]]]:
         """Account deals (all magics) since ``since``, or None if they cannot be read."""
         raise NotImplementedError
@@ -90,6 +94,11 @@ class MT5Broker(Broker):
             info = self.client.market.get_symbol_info(symbol)
             self._point[symbol] = float(info.get("point") or 0.0)
         return self._point[symbol]
+
+    def tick_size(self, symbol: str) -> Optional[float]:
+        info = self.client.market.get_symbol_info(symbol)
+        tick = float(info.get("trade_tick_size") or 0.0) or float(info.get("point") or 0.0)
+        return tick or None
 
     def quote(self, symbol: str) -> Dict[str, Any]:
         price = self.client.market.get_symbol_price(symbol)

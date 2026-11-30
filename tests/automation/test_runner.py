@@ -197,3 +197,17 @@ def test_demo_skips_when_algo_trading_is_off(journal):
     out = _runner(journal, broker, mode="demo").run_once(_now(bars))
     assert out[0]["action"] == "skipped" and "Algo Trading" in out[0]["reason"]
     assert broker.orders == []
+
+
+def test_stop_and_target_are_rounded_to_the_symbol_tick(journal):
+    from metatrader_automation.runner import round_to_tick
+
+    assert round_to_tick(3646.0087493072283, 0.001) == 3646.009
+    assert round_to_tick(3657.36737214397, 0.001) == 3657.367
+    assert round_to_tick(2000.26, 0.25) == 2000.25
+    bars = bars_from_ohlc([(2000, 2001, 1999, 2000.1234)] * 5, start="2026-01-06 08:00")
+    broker = FakeBroker(bars, bid=2000.1, ask=2000.3)
+    broker.tick = 0.001
+    _runner(journal, broker, mode="demo").run_once(_now(bars))
+    sent = broker.orders[0]
+    assert sent["stop_loss"] == 1995.123 and sent["take_profit"] == 2010.123
