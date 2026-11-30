@@ -21,6 +21,7 @@ class AsianBreakout(Strategy):
     strategy_id = "asian_breakout"
     version = "1"
     timeframe = "M15"
+    chart_overlays = ("asia_high", "asia_low")
     default_params = {
         "asia_start_hour": 0,
         "asia_end_hour": 7,

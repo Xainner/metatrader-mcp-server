@@ -14,12 +14,18 @@ Modes:
 The broker keeps the stop loss and take profit. The runner does not manage
 open positions further (no trailing or partial exits), matching the
 backtester.
+
+Reporting (charts, CSV/xlsx records, LLM narratives) happens after the
+trading decisions of a pass. Rendering and network calls run in the
+notifier's background thread; a reporting failure never blocks an order.
 """
 
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -30,6 +36,7 @@ from .broker import Broker
 from .config import RunnerConfig
 from .journal import Journal
 from .notify import NullNotifier, Notifier, esc
+from .records import DEAL_REASONS, Records, utc_iso
 from .strategies import Candidate, Strategy
 
 DEAL_EXIT_ENTRIES = (1, 2, 3)   # DEAL_ENTRY_OUT, INOUT, OUT_BY
@@ -62,6 +69,14 @@ class Runner:
         self.last_account: Optional[Dict[str, Any]] = None
         self.last_pass_at: Optional[float] = None
         self.failures = 0
+        rep = config.reports or {}
+        self.reports_dir = Path(rep.get("dir", "reports")) if config.reports is not None else None
+        self.charts = bool(self.reports_dir and rep.get("charts", True))
+        self.records = Records(str(self.reports_dir)) if self.reports_dir and rep.get("csv", True) else None
+        self.weekly_xlsx = bool(self.reports_dir and rep.get("weekly_xlsx", True))
+        self.llm_settings = config.llm
+        self._llm = None
+        self._prepared: Dict[str, Any] = {}   # strategy_id -> prepared bars of the current evaluation
 
     # ------------------------------------------------------------------
     def run_once(self, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
@@ -95,7 +110,7 @@ class Runner:
                 decision = {"strategy_id": strategy.strategy_id, "action": J.ERROR, "reason": str(exc)}
             if decision:
                 decisions.append(decision)
-        for step in (self._report_closed, self._daily_summary):
+        for step in (self._report_closed, self._daily_summary, self._weekly_report):
             try:
                 step(now, account)
             except Exception:  # reporting must never stop trading
@@ -125,9 +140,145 @@ class Runner:
                 continue
             sid = magics.get(int(d.get("magic", 0) or 0))
             if sid and int(d.get("entry", -1)) in DEAL_EXIT_ENTRIES:
-                self.notifier.closed(d, sid, account.get("balance"))
+                self._closed_trade(d, sid, deals, account)
             last_ticket = ticket
         self.journal.put("last_closed_deal_ticket", str(last_ticket))
+
+    def _deal_utc(self, deal: Dict[str, Any]) -> float:
+        return float(deal.get("time", 0)) - self.cfg.server_utc_offset_seconds
+
+    def _closed_trade(self, deal: Dict[str, Any], sid: str, deals: List[Dict[str, Any]], account: Dict[str, Any]) -> None:
+        """Notify one closing deal; also write its CSV row and draw its chart when enabled."""
+        position = int(deal.get("position_id", 0) or 0)
+        opening = next((x for x in deals if int(x.get("position_id", 0) or 0) == position
+                        and int(x.get("entry", -1)) == 0), None)
+        sent = self._sent_decision(sid, position, opening)
+        candidate = (sent or {}).get("candidate") or {}
+        net = sum(float(deal.get(k, 0) or 0) for k in ("profit", "commission", "swap", "fee"))
+        if opening is not None:
+            net += sum(float(opening.get(k, 0) or 0) for k in ("commission", "fee"))
+        direction = ("BUY" if int(opening.get("type", 0)) == 0 else "SELL") if opening else candidate.get("direction")
+        entry = float(opening["price"]) if opening else None
+        stop = candidate.get("stop_loss")
+        r_multiple = None
+        if entry is not None and stop is not None and abs(entry - float(stop)) > 0:
+            sign = 1 if direction == "BUY" else -1
+            r_multiple = round(sign * (float(deal.get("price", 0)) - entry) / abs(entry - float(stop)), 2)
+        reason = DEAL_REASONS.get(int(deal.get("reason", -1)), "")
+        balance = account.get("balance")
+        if self.records is not None:
+            try:
+                self.records.trade({
+                    "close_time_utc": utc_iso(self._deal_utc(deal)), "strategy_id": sid, "direction": direction,
+                    "volume": deal.get("volume"), "entry_price": entry, "stop_loss": stop,
+                    "take_profit": candidate.get("take_profit"), "exit_price": deal.get("price"), "exit_reason": reason,
+                    "profit": deal.get("profit"), "commission": deal.get("commission"), "swap": deal.get("swap"),
+                    "net": round(net, 2), "r_multiple": r_multiple, "balance_after": balance, "position_id": position,
+                    "request_id": (sent or {}).get("request_id"), "mode": self.cfg.mode})
+            except Exception:
+                logger.exception("writing trades.csv failed")
+        chart = None
+        if self.charts and entry is not None and stop is not None and candidate.get("take_profit") is not None:
+            chart = self._chart_builder(sid, direction=direction, entry=entry, stop_loss=float(stop),
+                                        take_profit=float(candidate["take_profit"]),
+                                        signal_time=pd.Timestamp(self._deal_utc(opening), unit="s", tz="UTC"),
+                                        exit_price=float(deal.get("price", 0)),
+                                        exit_time=pd.Timestamp(self._deal_utc(deal), unit="s", tz="UTC"),
+                                        name=f"closed_{position}", fetch=True,
+                                        subtitle=f"{sid} · cierre por {reason or '?'} · neto {net:+.2f}")
+        self.notifier.closed(deal, sid, balance, r_multiple=r_multiple, reason=reason, chart=chart)
+
+    def _sent_decision(self, sid: str, position: int, opening: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """The journaled send that opened ``position``: by position id, else the last send before the opening deal."""
+        sent = [d for d in self.journal.decisions(since_epoch=time.time() - 30 * 86400, strategy_id=sid, limit=500)
+                if d["action"] == J.SENT]
+        for d in sent:
+            if position and int((d.get("result") or {}).get("position_id") or 0) == position:
+                return d
+        if opening is not None:
+            opened_at = self._deal_utc(opening)
+            before = [d for d in sent if d["created_at"] <= opened_at + 120]
+            if before:
+                return before[0]   # newest first
+        return None
+
+    # ------------------------------------------------------------------ charts
+    def _chart_builder(self, sid: str, *, direction: str, entry: float, stop_loss: float, take_profit: float,
+                       signal_time: Optional[pd.Timestamp], name: str, subtitle: str = "",
+                       exit_price: Optional[float] = None, exit_time: Optional[pd.Timestamp] = None,
+                       fetch: bool = False) -> Optional[Callable[[], Optional[str]]]:
+        """A callable that draws the chart in the background thread (bars are read now, on this thread)."""
+        strategy = next((s for s in self.strategies if s.strategy_id == sid), None)
+        if strategy is None:
+            return None
+        try:
+            if fetch:
+                bars = self.broker.closed_bars(self.cfg.symbol, strategy.timeframe, strategy.warmup + 120)
+                prepared = strategy.prepare(bars) if not bars.empty else None
+            else:
+                prepared = self._prepared.get(sid)
+        except Exception:
+            logger.exception("bars for the %s chart could not be read", sid)
+            return None
+        if prepared is None or prepared.empty:
+            return None
+        frame = prepared.tail(160).copy()
+        path = str(self.reports_dir / "charts" / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}.png")
+        title = f"{self.cfg.symbol} {strategy.timeframe} · {sid} · {direction}"
+
+        def build() -> str:
+            from .charts import render_trade_chart
+
+            return render_trade_chart(frame, path=path, title=title, direction=direction, entry=entry,
+                                      stop_loss=stop_loss, take_profit=take_profit, signal_time=signal_time,
+                                      exit_price=exit_price, exit_time=exit_time,
+                                      overlays=strategy.chart_overlays, subtitle=subtitle)
+        return build
+
+    # ------------------------------------------------------------------ LLM
+    def _narrative(self, facts: Dict[str, Any], kind: str) -> Optional[Callable[[], Optional[str]]]:
+        """A callable for the background thread that returns the checked narrative, or None."""
+        settings = self.llm_settings
+        if not settings or not settings.get(kind, True):
+            return None
+
+        def build() -> Optional[str]:
+            from .llm import LLMClient, narrate
+
+            if self._llm is None:
+                self._llm = LLMClient.from_settings(settings)
+            text, _bad = narrate(self._llm, facts, kind=kind)
+            if not text:
+                return None
+            return f"🧠 <b>Análisis {'diario' if kind == 'daily' else 'semanal'}</b> <i>(LLM, solo lectura)</i>\n{esc(text)}"
+        return build
+
+    def _period_facts(self, start: datetime, end: datetime) -> Dict[str, Any]:
+        """Figures of a period from the journal and the account deals (computed here, never by the LLM)."""
+        decisions = self.journal.decisions(since_epoch=start.timestamp(), until_epoch=end.timestamp(), limit=100000)
+        per: Dict[str, Dict[str, Any]] = {}
+        for d in decisions:
+            s = per.setdefault(d["strategy_id"], {"acciones": {}, "motivos_descarte": {}})
+            s["acciones"][d["action"]] = s["acciones"].get(d["action"], 0) + 1
+            if d["action"] in (J.SKIPPED, J.REJECTED) and d.get("reason"):
+                key = re.sub(r"-?\d+(?:\.\d+)?", "#", d["reason"])[:90]
+                s["motivos_descarte"][key] = s["motivos_descarte"].get(key, 0) + 1
+        deals = self.broker.deals(start, end) or []
+        magics = self._magics()
+        for d in deals:
+            sid = magics.get(int(d.get("magic", 0) or 0))
+            if not sid:
+                continue
+            s = per.setdefault(sid, {"acciones": {}, "motivos_descarte": {}})
+            net = sum(float(d.get(k, 0) or 0) for k in ("profit", "commission", "swap", "fee"))
+            s["neto"] = round(s.get("neto", 0.0) + net, 2)
+            if int(d.get("entry", -1)) in DEAL_EXIT_ENTRIES:
+                s["cerradas"] = s.get("cerradas", 0) + 1
+                s["ganadas"] = s.get("ganadas", 0) + (1 if net > 0 else 0)
+        for s in per.values():
+            s["motivos_descarte"] = dict(sorted(s["motivos_descarte"].items(), key=lambda kv: -kv[1])[:5])
+        return {"simbolo": self.cfg.symbol, "modo": self.cfg.mode, "desde_utc": start.strftime("%Y-%m-%d"),
+                "hasta_utc": (end - timedelta(seconds=1)).strftime("%Y-%m-%d"), "estrategias": per}
 
     def _daily_summary(self, now: datetime, account: Dict[str, Any]) -> None:
         """Once per UTC day, summarize the previous day from the journal and the account deals."""
@@ -163,6 +314,63 @@ class Runner:
             lines.append("Sin señales ese día.")
         self.notifier.daily_summary("\n".join(lines))
         self.journal.put("daily_summary_day", yesterday)
+        if per or closed:
+            facts = self._period_facts(start, end)
+            facts.update({"saldo_inicio_dia": round(info["start_balance"], 2),
+                          "saldo_actual": round(float(account.get("balance", 0)), 2),
+                          "dia_detenido": bool(info["halted"])})
+            narrative = self._narrative(facts, "daily")
+            if narrative is not None:
+                self.notifier.post_media("text", "", narrative)
+
+    def _weekly_report(self, now: datetime, account: Dict[str, Any]) -> None:
+        """On the first pass of each ISO week: xlsx of the previous week, balance chart and LLM narrative."""
+        if self.reports_dir is None and not self.llm_settings:
+            return
+        monday = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+        start = monday - timedelta(days=7)
+        week = start.strftime("%G-W%V")
+        done = self.journal.get("weekly_report_week")
+        if done == week:
+            return
+        if done is None:  # first run: start with the next week instead of reporting a week the runner did not see
+            self.journal.put("weekly_report_week", week)
+            return
+        self.journal.put("weekly_report_week", week)
+        period = f"{start:%Y-%m-%d} a {(monday - timedelta(days=1)):%Y-%m-%d}"
+        trades = [t for t in (self.records.read_trades() if self.records else [])
+                  if start.strftime("%Y-%m-%d") <= t.get("close_time_utc", "")[:10] < monday.strftime("%Y-%m-%d")]
+        if self.weekly_xlsx:
+            raw = self.journal.decisions(since_epoch=start.timestamp(), until_epoch=monday.timestamp(), limit=100000)
+            decisions = [{"time_utc": utc_iso(d["created_at"]), "mode": d["mode"], "strategy_id": d["strategy_id"],
+                          "bar_time": d["bar_time"], "direction": d["direction"], "action": d["action"],
+                          "reason": d["reason"], "request_id": d["request_id"],
+                          **{k: (d.get("candidate") or {}).get(k) for k in ("reference_price", "stop_loss", "take_profit")}}
+                         for d in reversed(raw) if d["action"] != J.SIGNAL]
+            path = str(self.reports_dir / f"semana_{week}.xlsx")
+            start_balance = self.journal.day(start.date().isoformat()).get("start_balance")
+
+            def build_xlsx() -> str:
+                from .records import build_workbook
+
+                return build_workbook(path, trades=trades, decisions=decisions, period=period, start_balance=start_balance)
+            self.notifier.post_media("document", f"📒 <b>Registro semanal</b> {period}\n"
+                                                 f"{len(trades)} operaciones cerradas · {len(decisions)} decisiones", build_xlsx)
+        points = [(pd.Timestamp(t["close_time_utc"], tz="UTC"), float(t["balance_after"]))
+                  for t in trades if t.get("balance_after") not in ("", None)]
+        if self.charts and len(points) >= 2:
+            equity_path = str(self.reports_dir / "charts" / f"saldo_{week}.png")
+
+            def build_equity() -> str:
+                from .charts import render_equity_chart
+
+                return render_equity_chart(points, path=equity_path, title=f"Saldo tras cada cierre · {period}")
+            self.notifier.post_media("photo", f"📈 Saldo {period}", build_equity)
+        facts = self._period_facts(start, monday)
+        facts["saldo_actual"] = round(float(account.get("balance", 0)), 2)
+        narrative = self._narrative(facts, "weekly")
+        if narrative is not None and facts["estrategias"]:
+            self.notifier.post_media("text", "", narrative)
 
     def heartbeat_state(self) -> Dict[str, Any]:
         account = self.last_account or {}
@@ -189,15 +397,40 @@ class Runner:
         candidate = strategy.evaluate_at(prepared, len(prepared) - 1)
         decision = None
         if candidate is not None:
-            decision = self._handle(strategy, candidate, now, account, state)
+            self._prepared[strategy.strategy_id] = prepared
+            try:
+                decision = self._handle(strategy, candidate, now, account, state)
+            finally:
+                self._prepared.pop(strategy.strategy_id, None)
         self.journal.set_last_bar(strategy.strategy_id, symbol, last_iso)
         return decision
 
     def _record(self, candidate: Candidate, action: str, reason: Optional[str] = None,
                 request_id: Optional[str] = None, result: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         decision = self._journal_decision(candidate, action, reason, request_id, result)
+        volume = ((result or {}).get("data") or {}).get("volume")
+        if self.records is not None:
+            try:
+                self.records.decision({"time_utc": utc_iso(time.time()), "mode": self.cfg.mode,
+                                       "strategy_id": candidate.strategy_id, "bar_time": candidate.bar_time.isoformat(),
+                                       "direction": candidate.direction, "action": action, "reason": reason,
+                                       "request_id": request_id, "reference_price": candidate.reference_price,
+                                       "stop_loss": candidate.stop_loss, "take_profit": candidate.take_profit,
+                                       "volume": volume})
+            except Exception:
+                logger.exception("writing decisiones.csv failed")
+        chart = None
+        if self.charts and action in (J.SHADOW, J.SENT):
+            try:
+                chart = self._chart_builder(candidate.strategy_id, direction=candidate.direction,
+                                            entry=candidate.reference_price, stop_loss=candidate.stop_loss,
+                                            take_profit=candidate.take_profit, signal_time=candidate.bar_time,
+                                            name=request_id or f"{candidate.strategy_id}_{candidate.bar_time:%Y%m%dT%H%M}",
+                                            subtitle=f"{candidate.reason} · {action}"[:140])
+            except Exception:
+                logger.exception("chart preparation failed")
         try:
-            self.notifier.decision(decision, candidate.as_dict(), mode=self.cfg.mode)
+            self.notifier.decision(decision, candidate.as_dict(), mode=self.cfg.mode, chart=chart)
         except Exception:
             logger.exception("notification failed")
         return decision

@@ -19,6 +19,7 @@ class DonchianTrend(Strategy):
     strategy_id = "donchian_trend"
     version = "1"
     timeframe = "H1"
+    chart_overlays = ("ema_fast", "ema_slow", "dc_high", "dc_low")
     default_params = {
         "channel": 20,
         "ema_fast": 50,

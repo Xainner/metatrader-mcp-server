@@ -41,6 +41,10 @@ class RunnerConfig:
     risk: RunnerRisk = field(default_factory=RunnerRisk)
     filters: EntryFilters = field(default_factory=EntryFilters)
     notify: Optional[Dict[str, Any]] = None   # {"secrets_file", "skip_summary_minutes", "heartbeat": {...}}
+    # {"dir": "reports", "charts": true, "csv": true, "weekly_xlsx": true}; None disables all three
+    reports: Optional[Dict[str, Any]] = None
+    # {"secrets_file", "model", "base_url", "timeout_seconds", "daily": true, "weekly": true}; reports only
+    llm: Optional[Dict[str, Any]] = None
     strategies: List[Dict[str, Any]] = field(default_factory=lambda: [
         {"type": "asian_breakout"}, {"type": "donchian_trend"}, {"type": "ema_pullback"}])
 

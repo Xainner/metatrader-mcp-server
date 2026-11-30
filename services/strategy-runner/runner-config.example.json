@@ -42,6 +42,19 @@
       "interval_seconds": 60
     }
   },
+  "reports": {
+    "dir": "reports",
+    "charts": true,
+    "csv": true,
+    "weekly_xlsx": true
+  },
+  "llm": {
+    "secrets_file": "secrets/opencode-go.json",
+    "model": "glm-5.3-flash",
+    "timeout_seconds": 90,
+    "daily": true,
+    "weekly": true
+  },
   "strategies": [
     {
       "type": "asian_breakout"

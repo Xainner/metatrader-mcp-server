@@ -22,6 +22,7 @@ class EmaPullback(Strategy):
     strategy_id = "ema_pullback"
     version = "1"
     timeframe = "M15"
+    chart_overlays = ("ema_fast", "ema_mid", "ema_slow")
     default_params = {
         "ema_fast": 20,
         "ema_mid": 50,

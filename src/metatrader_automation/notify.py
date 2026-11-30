@@ -26,9 +26,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections import Counter
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Union
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +74,36 @@ class TelegramClient:
             raise TelegramError("chat_id is not configured")
         self.call("sendMessage", {"chat_id": self.chat_id, "text": text[:4000], "parse_mode": "HTML",
                                   "disable_web_page_preview": "true"})
+
+    def send_file(self, method: str, field: str, path: str, caption: str = "") -> None:
+        """sendPhoto / sendDocument with a multipart upload."""
+        if self.chat_id is None:
+            raise TelegramError("chat_id is not configured")
+        boundary = uuid.uuid4().hex
+        parts = []
+        for name, value in (("chat_id", str(self.chat_id)), ("caption", caption[:1024]), ("parse_mode", "HTML")):
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+        filename = Path(path).name
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\n"
+                     f"Content-Type: application/octet-stream\r\n\r\n".encode())
+        parts.append(Path(path).read_bytes())
+        parts.append(f"\r\n--{boundary}--\r\n".encode())
+        req = urllib.request.Request(API.format(token=self._token, method=method), data=b"".join(parts),
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=max(self.timeout, 60)) as resp:
+                payload = json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            payload = json.loads(exc.read().decode() or "{}")
+        if not payload.get("ok"):
+            raise TelegramError(payload.get("description", "unknown error"),
+                                retry_after=(payload.get("parameters") or {}).get("retry_after"))
+
+    def send_photo(self, path: str, caption: str = "") -> None:
+        self.send_file("sendPhoto", "photo", path, caption)
+
+    def send_document(self, path: str, caption: str = "") -> None:
+        self.send_file("sendDocument", "document", path, caption)
 
 
 class TelegramError(RuntimeError):
@@ -122,7 +154,7 @@ class Notifier:
         self._skips: Counter = Counter()
         self._skips_since = time.time()
         self._errors: Dict[str, float] = {}
-        self._queue: "queue.Queue[Optional[str]]" = queue.Queue(maxsize=500)
+        self._queue: "queue.Queue[Optional[Union[str, Dict[str, Any]]]]" = queue.Queue(maxsize=500)
         self.sent: List[str] = []           # delivered texts (tests and diagnostics)
         self._thread = None
         if client is not None and start_thread:
@@ -138,10 +170,46 @@ class Notifier:
         except queue.Full:
             logger.warning("notification queue full; dropping a message")
 
-    def _deliver(self, text: str) -> None:
+    def post_media(self, kind: str, caption: str, build: Callable[[], Optional[str]]) -> None:
+        """Queue a photo/document/text whose content ``build`` produces in the background thread.
+
+        ``kind`` is "photo", "document" or "text". For files, ``build`` returns a path; for text,
+        the message. If ``build`` fails or returns None, ``caption`` is sent as plain text instead.
+        """
+        if self.client is None:
+            return
+        try:
+            self._queue.put_nowait({"kind": kind, "caption": caption, "build": build})
+        except queue.Full:
+            logger.warning("notification queue full; dropping a %s", kind)
+
+    def _deliver_item(self, item: Union[str, Dict[str, Any]]) -> None:
+        if isinstance(item, str):
+            self._deliver(item)
+            return
+        try:
+            built = item["build"]()
+        except Exception:
+            logger.exception("building a %s for Telegram failed", item["kind"])
+            built = None
+        if not built:
+            if item["caption"]:
+                self._deliver(item["caption"])
+            return
+        if item["kind"] == "text":
+            self._deliver(built)
+        else:
+            self._deliver(item["caption"], path=built, kind=item["kind"])
+
+    def _deliver(self, text: str, *, path: Optional[str] = None, kind: str = "text") -> None:
         for attempt in range(4):
             try:
-                self.client.send(text)
+                if path and kind == "photo":
+                    self.client.send_photo(path, text)
+                elif path and kind == "document":
+                    self.client.send_document(path, text)
+                else:
+                    self.client.send(text)
                 self.sent.append(text)
                 return
             except TelegramError as exc:
@@ -159,7 +227,7 @@ class Notifier:
             try:
                 if text is None:
                     return
-                self._deliver(text)
+                self._deliver_item(text)
             finally:
                 self._queue.task_done()
 
@@ -170,7 +238,7 @@ class Notifier:
                 item = self._queue.get_nowait()
                 self._queue.task_done()
                 if item is not None:
-                    self._deliver(item)
+                    self._deliver_item(item)
             return
         # An empty queue is not enough: the worker may hold a dequeued message that is
         # still being sent. unfinished_tasks only drops when task_done() runs after delivery.
@@ -189,7 +257,7 @@ class Notifier:
         self.post(f"⏹️ <b>Runner detenido</b> · {esc(self.label)}\n{esc(reason)}")
 
     def decision(self, decision: Dict[str, Any], candidate: Optional[Dict[str, Any]], *, mode: str,
-                 risk_amount: Optional[float] = None) -> None:
+                 risk_amount: Optional[float] = None, chart: Optional[Callable[[], Optional[str]]] = None) -> None:
         action = decision.get("action")
         sid, direction = decision.get("strategy_id"), decision.get("direction")
         if action == "skipped":
@@ -209,24 +277,36 @@ class Notifier:
         if volume is not None:
             sizing = f"\nVolumen {volume} lotes" + (f" · pérdida al SL {abs(loss):.2f}" if loss is not None else "")
         if action == "shadow":
-            self.post(f"👻 <b>Señal (sombra)</b> · {esc(sid)} {esc(direction)}{levels}{sizing}\n<i>No se envió: modo sombra.</i>")
+            self._post_maybe_chart(f"👻 <b>Señal (sombra)</b> · {esc(sid)} {esc(direction)}{levels}{sizing}\n"
+                                   f"<i>No se envió: modo sombra.</i>", chart)
         elif action == "sent":
             status = result.get("status")
             icon = "✅" if status in ("done", "partial") else "⚠️"
-            self.post(f"{icon} <b>Orden {esc(status)}</b> · {esc(sid)} {esc(direction)}{levels}{sizing}\n"
-                      f"{esc(result.get('message', ''))[:300]}\nID {esc(decision.get('request_id'))}")
+            self._post_maybe_chart(f"{icon} <b>Orden {esc(status)}</b> · {esc(sid)} {esc(direction)}{levels}{sizing}\n"
+                                   f"{esc(result.get('message', ''))[:300]}\nID {esc(decision.get('request_id'))}", chart)
         elif action == "rejected":
             self.post(f"❌ <b>Rechazada</b> · {esc(sid)} {esc(direction)}{levels}\n{esc(decision.get('reason', ''))[:300]}")
         elif action == "error":
             self.error(f"{sid}: {decision.get('reason')}")
 
-    def closed(self, deal: Dict[str, Any], strategy_id: str, balance: Optional[float]) -> None:
+    def _post_maybe_chart(self, text: str, chart: Optional[Callable[[], Optional[str]]]) -> None:
+        if chart is None:
+            self.post(text)
+        else:
+            self.post_media("photo", text, chart)
+
+    def closed(self, deal: Dict[str, Any], strategy_id: str, balance: Optional[float], *,
+               r_multiple: Optional[float] = None, reason: str = "",
+               chart: Optional[Callable[[], Optional[str]]] = None) -> None:
         net = float(deal.get("profit", 0)) + float(deal.get("commission", 0)) + float(deal.get("swap", 0)) + float(deal.get("fee", 0) or 0)
         icon = "💰" if net > 0 else "🔻"
         when = datetime.fromtimestamp(int(deal.get("time", 0)), tz=timezone.utc).strftime("%H:%M UTC")
-        self.post(f"{icon} <b>Posición cerrada</b> · {esc(strategy_id)}\n"
-                  f"{deal.get('volume')} lotes a {deal.get('price')} · {when}\n"
-                  f"Resultado: <b>{net:+.2f}</b>" + (f" · Saldo {balance:.2f}" if balance is not None else ""))
+        r_text = f" ({r_multiple:+.2f}R)" if r_multiple is not None else ""
+        why = f" por {esc(reason)}" if reason else ""
+        text = (f"{icon} <b>Posición cerrada{why}</b> · {esc(strategy_id)}\n"
+                f"{deal.get('volume')} lotes a {deal.get('price')} · {when}\n"
+                f"Resultado: <b>{net:+.2f}</b>{r_text}" + (f" · Saldo {balance:.2f}" if balance is not None else ""))
+        self._post_maybe_chart(text, chart)
 
     def halted(self, reason: str) -> None:
         self.post(f"🛑 <b>Entradas detenidas por hoy</b> · {esc(self.label)}\n{esc(reason)}")

@@ -12,7 +12,7 @@ call exactly these two methods, so a backtest runs the code that trades.
 """
 
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import pandas as pd
 
@@ -49,6 +49,7 @@ class Strategy:
     strategy_id: str = ""
     version: str = "1"
     timeframe: str = "M15"
+    chart_overlays: Tuple[str, ...] = ()   # prepared columns drawn on trade charts
     default_params: Dict[str, Any] = {}
 
     def __init__(self, strategy_id: Optional[str] = None, timeframe: Optional[str] = None, **params: Any):

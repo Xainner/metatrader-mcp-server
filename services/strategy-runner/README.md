@@ -53,3 +53,13 @@ Cómo leer el backtest: `expectancy_r` y `profit_factor` deben quedar claramente
 ## Configuración
 
 `runner-config.example.json` documenta cada campo. `risk.core` se pasa tal cual al `RiskGuard` del núcleo (ver `src/metatrader_client/risk.py`). `state_db` debe ser el mismo archivo que usa el MCP, para que las reservas y los `request_id` se coordinen entre Rinari y el runner.
+
+## Gráficos, registros e informes
+
+Requieren el extra `reports` (`pip install ".[reports]"`: matplotlib y openpyxl). Todo se genera después de las decisiones del pase y se dibuja o envía en el hilo de fondo del notificador; un fallo de informes nunca bloquea una orden.
+
+- `reports.charts`: PNG con velas, entrada, SL, TP y los indicadores de la estrategia (`chart_overlays`) en cada señal en sombra u orden enviada, y con la salida marcada al cerrar. Se envía a Telegram como foto; si el gráfico falla, llega el texto.
+- `reports.csv`: `reports/decisiones.csv` (cada decisión final) y `reports/trades.csv` (cada cierre con entrada, SL, TP, salida, motivo, neto, R y saldo). UTF-8 con BOM, punto decimal.
+- `reports.weekly_xlsx`: el primer pase de cada semana ISO envía `semana_<AAAA-Www>.xlsx` (Resumen, Operaciones, Decisiones, Saldo) y el gráfico de saldo de la semana anterior. La primera semana tras activarlo solo fija el cursor.
+
+`llm` (opcional) añade un análisis en texto al resumen diario y al semanal. El runner calcula todas las cifras; el modelo solo las redacta. Si el texto contiene un número que no está en los datos, se descarta. El LLM nunca participa en señales, tamaños, órdenes ni límites. Endpoint compatible con OpenAI (OpenCode Go por defecto); el archivo de secretos lleva `api_key` y `base_url`, y cada informe envía una cabecera `x-opencode-session` estable.
