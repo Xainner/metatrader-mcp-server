@@ -151,9 +151,9 @@ def test_flush_waits_for_message_in_flight():
 def test_skip_summary_shows_when_each_skip_happened_in_local_time(monkeypatch):
     import metatrader_automation.notify as N
 
-    n = Notifier(FakeTelegram(), start_thread=False, skip_summary_seconds=0, utc_offset_hours=-6)
     skip_at = datetime(2026, 12, 1, 0, 39, 45, tzinfo=timezone.utc).timestamp()
     monkeypatch.setattr(N.time, "time", lambda: skip_at)
+    n = Notifier(FakeTelegram(), start_thread=False, skip_summary_seconds=0, utc_offset_hours=-6)
     n.decision({"strategy_id": "k", "direction": "SELL", "action": "skipped",
                 "reason": "strategy already has 1 open position(s)"}, None, mode="demo")
     n.tick()
