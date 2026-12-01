@@ -1,0 +1,11 @@
+[Unit]
+Description=Aurum Sentinel - strategy runner heartbeat watchdog
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/apps/aurum-sentinel/watchdog.py %h/.config/aurum-sentinel/config.json
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

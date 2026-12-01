@@ -1,0 +1,24 @@
+{
+  "_comment": "Candidates for the strategy lab (metatrader-strategy-runner lab). Parameters are fixed here before a run; paths are relative to --base-dir.",
+  "data": {
+    "M5": "data/xauusdm-m5.csv",
+    "M15": "data/xauusdm-m15.csv",
+    "H1": "data/xauusdm-h1-long.csv",
+    "H4": "data/xauusdm-h4-long.csv",
+    "D1": "data/xauusdm-d1-long.csv"
+  },
+  "candidates": [
+    {"type": "donchian_trend"},
+    {"type": "donchian_trend", "timeframe": "M15"},
+    {"type": "asian_breakout"},
+    {"type": "ema_pullback"},
+    {"type": "ema_pullback", "timeframe": "M5"},
+    {"type": "tsmom"},
+    {"type": "tsmom", "timeframe": "H1"},
+    {"type": "tsmom", "timeframe": "D1", "params": {"lookbacks": [20, 60, 120]}},
+    {"type": "keltner_trend"},
+    {"type": "keltner_trend", "timeframe": "H1"},
+    {"type": "session_momentum"},
+    {"type": "session_momentum", "timeframe": "M15"}
+  ]
+}

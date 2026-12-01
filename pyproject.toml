@@ -45,7 +45,7 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["metatrader_mcp*", "metatrader_client*", "metatrader_openapi*", "metatrader_quote*"]
+include = ["metatrader_mcp*", "metatrader_client*", "metatrader_openapi*", "metatrader_quote*", "metatrader_automation*"]
 
 [project.urls]
 "Homepage" = "https://github.com/ariadng/metatrader-mcp-server"
@@ -53,8 +53,14 @@ include = ["metatrader_mcp*", "metatrader_client*", "metatrader_openapi*", "meta
 
 [project.optional-dependencies]
 client = []
+reports = [
+  "matplotlib>=3.8,<4",
+  "openpyxl>=3.1,<4",
+]
 dev = [
   "pytest>=8.3.5,<10",
+  "matplotlib>=3.8,<4",
+  "openpyxl>=3.1,<4",
   "httpx>=0.24.0,<1",
   "anyio>=4,<5",
   "build>=1.2.2.post1",
@@ -64,6 +70,7 @@ dev = [
 "metatrader-mcp-server" = "metatrader_mcp.cli:main"
 "metatrader-http-server" = "metatrader_openapi.main:main"
 "metatrader-quote-server" = "metatrader_quote.cli:main"
+"metatrader-strategy-runner" = "metatrader_automation.cli:main"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
