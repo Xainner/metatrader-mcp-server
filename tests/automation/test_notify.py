@@ -146,3 +146,19 @@ def test_flush_waits_for_message_in_flight():
     _time.sleep(0.05)          # the worker has dequeued it and is sending
     n.flush(timeout=5)
     assert len(n.client.texts) == 1
+
+
+def test_skip_summary_shows_when_each_skip_happened_in_local_time(monkeypatch):
+    import metatrader_automation.notify as N
+
+    n = Notifier(FakeTelegram(), start_thread=False, skip_summary_seconds=0, utc_offset_hours=-6)
+    skip_at = datetime(2026, 12, 1, 0, 39, 45, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr(N.time, "time", lambda: skip_at)
+    n.decision({"strategy_id": "k", "direction": "SELL", "action": "skipped",
+                "reason": "strategy already has 1 open position(s)"}, None, mode="demo")
+    n.tick()
+    n.flush()
+    text = n.client.texts[0]
+    assert "horas UTC-6" in text and "×1 · a las 18:39" in text
+    assert n.clock(skip_at) == "18:39 (00:39 UTC)"
+    assert Notifier(None, start_thread=False).clock(skip_at) == "00:39 UTC"

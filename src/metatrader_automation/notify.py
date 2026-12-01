@@ -28,7 +28,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -146,15 +146,17 @@ class Notifier:
     def __init__(self, client: Optional[TelegramClient], *, label: str = "XAUUSDm",
                  skip_summary_seconds: float = 3600.0, error_repeat_seconds: float = 900.0,
                  heartbeat: Optional[SshHeartbeat] = None, start_thread: bool = True,
-                 signal_messages: bool = True):
+                 signal_messages: bool = True, utc_offset_hours: float = 0.0):
         self.client = client
         self.label = label
+        self.utc_offset_hours = float(utc_offset_hours)   # owner's clock for times in messages (UTC kept alongside)
         # False: no per-signal messages (shadow/sent/skipped/filtered); closes, summaries and errors still go out.
         self.signal_messages = signal_messages
         self.heartbeat = heartbeat
         self.skip_summary_seconds = skip_summary_seconds
         self.error_repeat_seconds = error_repeat_seconds
         self._skips: Counter = Counter()
+        self._skip_times: Dict[Any, List[float]] = {}
         self._skips_since = time.time()
         self._errors: Dict[str, float] = {}
         self._queue: "queue.Queue[Optional[Union[str, Dict[str, Any]]]]" = queue.Queue(maxsize=500)
@@ -269,6 +271,7 @@ class Notifier:
             # Group by the reason's wording, not its numbers (spread values, losses...).
             reason = re.sub(r"\d+(?:\.\d+)?", "#", (decision.get("reason") or "").split(":")[0]).strip()
             self._skips[(sid, reason)] += 1
+            self._skip_times.setdefault((sid, reason), []).append(time.time())
             return
         levels = ""
         if candidate:
@@ -308,6 +311,17 @@ class Notifier:
         self._post_maybe_chart(f"🚫 <b>Señal descartada</b> · {esc(candidate.get('strategy_id'))} "
                                f"{esc(candidate.get('direction'))}{levels}\n{why}\n<i>No se envió ninguna orden.</i>", chart)
 
+    def zone_label(self) -> str:
+        return f"UTC{self.utc_offset_hours:+g}" if self.utc_offset_hours else "UTC"
+
+    def clock(self, epoch: float, *, utc: bool = True) -> str:
+        """``18:39 (00:39 UTC)`` in the owner's clock, or ``00:39 UTC`` without an offset."""
+        t = datetime.fromtimestamp(epoch, tz=timezone.utc)
+        if not self.utc_offset_hours:
+            return t.strftime("%H:%M UTC")
+        local = (t + timedelta(hours=self.utc_offset_hours)).strftime("%H:%M")
+        return f"{local} ({t:%H:%M} UTC)" if utc else local
+
     def _post_maybe_chart(self, text: str, chart: Optional[Callable[[], Optional[str]]]) -> None:
         if chart is None:
             self.post(text)
@@ -319,7 +333,7 @@ class Notifier:
                chart: Optional[Callable[[], Optional[str]]] = None) -> None:
         net = float(deal.get("profit", 0)) + float(deal.get("commission", 0)) + float(deal.get("swap", 0)) + float(deal.get("fee", 0) or 0)
         icon = "💰" if net > 0 else "🔻"
-        when = datetime.fromtimestamp(int(deal.get("time", 0)), tz=timezone.utc).strftime("%H:%M UTC")
+        when = self.clock(int(deal.get("time", 0)))
         r_text = f" ({r_multiple:+.2f}R)" if r_multiple is not None else ""
         why = f" por {esc(reason)}" if reason else ""
         text = (f"{icon} <b>Posición cerrada{why}</b> · {esc(strategy_id)}\n"
@@ -348,10 +362,16 @@ class Notifier:
         """Called after every pass: hourly skip summary and heartbeat."""
         now = time.time()
         if self._skips and now - self._skips_since >= self.skip_summary_seconds:
-            lines = [f"• {esc(sid)}: {esc(reason)} ×{n}" for (sid, reason), n in self._skips.most_common(12)]
+            lines = []
+            for key, n in self._skips.most_common(12):
+                times = self._skip_times.get(key, [])[-3:]
+                at = f" · a las {', '.join(self.clock(t, utc=False) for t in times)}" if times else ""
+                lines.append(f"• {esc(key[0])}: {esc(key[1])} ×{n}{at}")
             minutes = int((now - self._skips_since) / 60)
-            self.post(f"⏭️ <b>Señales descartadas</b> (últimos {minutes} min)\n" + "\n".join(lines))
+            self.post(f"⏭️ <b>Señales descartadas</b> (últimos {minutes} min, horas {self.zone_label()})\n"
+                      + "\n".join(lines))
             self._skips.clear()
+            self._skip_times.clear()
             self._skips_since = now
         elif not self._skips and now - self._skips_since >= self.skip_summary_seconds:
             self._skips_since = now
@@ -376,4 +396,5 @@ def build_notifier(settings: Optional[Dict[str, Any]], *, label: str) -> Notifie
     heartbeat = SshHeartbeat(hb["ssh_host"], hb["path"], interval_seconds=hb.get("interval_seconds", 60)) if hb else None
     return Notifier(client, label=settings.get("label") or label, heartbeat=heartbeat,
                     skip_summary_seconds=float(settings.get("skip_summary_minutes", 60)) * 60,
-                    signal_messages=bool(settings.get("signal_messages", True)))
+                    signal_messages=bool(settings.get("signal_messages", True)),
+                    utc_offset_hours=float(settings.get("utc_offset_hours", 0)))
